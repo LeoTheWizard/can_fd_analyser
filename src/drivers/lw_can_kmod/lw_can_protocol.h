@@ -5,7 +5,7 @@
  * This deliberately does NOT include the firmware's common/usb_can_protocol.h:
  * that header pulls in host headers (lw_mcp251xfd/can.h) and host types. We
  * redefine the same layout here with kernel fixed-width (__le32 / __u8) types.
- * The static_assert below enforces the fixed 84-byte wire size; if it fails the layout has
+ * The static_assert below pins the packet header size; if it fails the layout has
  * drifted from the firmware and frames will not parse.
  *
  * Keep this in sync with src/common/usb_can_protocol.h.
@@ -46,9 +46,6 @@ struct lw_can_status {
 	__u8 _reserved;
 } __packed;
 
-/* Start-of-frame marker: first field of every bulk packet (little-endian 0x55,0xAA). */
-#define LW_CAN_SOF 0xAA55
-
 /* Bulk packet type tag. */
 #define LW_CAN_MSG_FRAME    0x00
 #define LW_CAN_MSG_ERROR    0x01
@@ -74,17 +71,16 @@ struct lw_can_bittiming {
 } __packed;
 
 /*
- * CAN frame as carried on the wire. Mirrors the firmware's can_frame_t, which is
- * NOT packed and therefore 72 bytes (id 4 + flags 1 + dlc 1 + data 64, padded to
- * a multiple of 4). Do not add __packed here — that would make it 70 and break
- * the layout.
+ * CAN frame payload as carried on the wire (type == LW_CAN_MSG_FRAME). Packed and
+ * variable length: only the first (payload_len - LW_CAN_FRAME_HEADER_SIZE) data
+ * bytes are present. Mirrors the firmware's usb_can_frame_wire_t.
  */
-struct lw_can_frame {
+struct lw_can_frame_wire {
 	__le32 id;
 	__u8   flags;
 	__u8   dlc;
 	__u8   data[64];
-};
+} __packed;
 
 /* Bus error / state event. Mirrors the firmware's __packed usb_can_error_t. */
 struct lw_can_error {
@@ -129,24 +125,33 @@ struct lw_can_tx_event {
 } __packed;
 
 /*
- * Bulk packet (both directions). Field order keeps every member naturally
- * aligned, so the struct is a fixed 84 bytes without packing — matching the
- * firmware. The crc covers all bytes before it (offsetof(crc)), sof included.
+ * Fixed header prefixing every decoded bulk packet, mirroring the firmware's
+ * usb_can_packet_header_t. On the wire a packet is:
+ *
+ *   [ header ][ payload (payload_len bytes) ][ __le32 crc ]
+ *
+ * crc is CRC-32 (IEEE 802.3) over the header+payload. That whole buffer is then
+ * COBS-encoded and terminated with a single 0x00 delimiter byte, so the byte
+ * stream is framed by splitting on 0x00 — no start-of-frame marker is needed.
  */
-struct lw_can_packet {
-	__le16 sof;
-	__u8   type;
-	__u8   _reserved;
-	__le32 timestamp_us;
-	union {
-		struct lw_can_frame    frame;
-		struct lw_can_error    error;
-		struct lw_can_tx_event tx_event;
-	} payload;
-	__le32 crc;
-};
+struct lw_can_packet_header {
+	__u8   type;          /* LW_CAN_MSG_* */
+	__le32 timestamp_us;  /* RX/TX timestamp; echo cookie on host TX frames */
+	__le16 payload_len;   /* payload bytes following this header */
+} __packed;
 
-static_assert(sizeof(struct lw_can_packet) == 84,
-	      "lw_can_packet must be 84 bytes to match the firmware wire format");
+/* Wire-format sizes (bytes), matching src/common/usb_can_protocol.h. */
+#define LW_CAN_PACKET_HEADER_SIZE 7
+#define LW_CAN_FRAME_HEADER_SIZE  6  /* id(4) + flags(1) + dlc(1), before data[] */
+#define LW_CAN_CRC_SIZE           4
+#define LW_CAN_MAX_DATA           64
+#define LW_CAN_MAX_PAYLOAD        (LW_CAN_FRAME_HEADER_SIZE + LW_CAN_MAX_DATA) /* 70 */
+#define LW_CAN_MAX_DECODED \
+	(LW_CAN_PACKET_HEADER_SIZE + LW_CAN_MAX_PAYLOAD + LW_CAN_CRC_SIZE) /* 81 */
+/* Worst-case COBS overhead (1 byte / 254) + leading code + 0x00 delimiter. */
+#define LW_CAN_MAX_ENCODED (LW_CAN_MAX_DECODED + LW_CAN_MAX_DECODED / 254 + 2) /* 83 */
+
+static_assert(sizeof(struct lw_can_packet_header) == LW_CAN_PACKET_HEADER_SIZE,
+	      "lw_can_packet_header must be 7 bytes to match the firmware wire format");
 
 #endif /* _LW_CAN_PROTOCOL_H_ */

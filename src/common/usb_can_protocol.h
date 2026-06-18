@@ -43,18 +43,18 @@
  * buffer on receipt so framing starts clean; the host should likewise discard any
  * buffered device→host (bulk IN) data until the first packet whose CRC validates.
  */
-#define USB_CAN_REQ_OPEN             0x01
-#define USB_CAN_REQ_CLOSE            0x02 /**< Close the CAN bus. No data payload. */
-#define USB_CAN_REQ_SET_BITTIMING    0x03 /**< Set nominal bit timing. Data = usb_can_bittiming_t. */
-#define USB_CAN_REQ_SET_MODE         0x04 /**< Set operating mode. wValue = mcp251xfd_opmode_t. */
-#define USB_CAN_REQ_SET_TERMINATION  0x05 /**< Enable/disable 120Ω termination. wValue = 1 (on) or 0 (off). */
+#define USB_CAN_REQ_OPEN 0x01
+#define USB_CAN_REQ_CLOSE 0x02              /**< Close the CAN bus. No data payload. */
+#define USB_CAN_REQ_SET_BITTIMING 0x03      /**< Set nominal bit timing. Data = usb_can_bittiming_t. */
+#define USB_CAN_REQ_SET_MODE 0x04           /**< Set operating mode. wValue = mcp251xfd_opmode_t. */
+#define USB_CAN_REQ_SET_TERMINATION 0x05    /**< Enable/disable 120Ω termination. wValue = 1 (on) or 0 (off). */
 #define USB_CAN_REQ_SET_DATA_BITTIMING 0x06 /**< Set data-phase (CAN FD) bit timing. Data = usb_can_bittiming_t. */
-#define USB_CAN_REQ_RESTART          0x07 /**< Recover from bus-off and resume NORMAL mode. No data payload. */
-#define USB_CAN_REQ_GET_STATUS       0x08 /**< Device-to-host: read usb_can_status_t. */
+#define USB_CAN_REQ_RESTART 0x07            /**< Recover from bus-off and resume NORMAL mode. No data payload. */
+#define USB_CAN_REQ_GET_STATUS 0x08         /**< Device-to-host: read usb_can_status_t. */
 
 /** Bus state values in usb_can_status_t.bus_state (match the device's can_bus_state_t). */
-#define USB_CAN_STATE_CONFIG  0 /**< Off the bus (not yet opened). */
-#define USB_CAN_STATE_ACTIVE  1 /**< Error-active (healthy). */
+#define USB_CAN_STATE_CONFIG 0  /**< Off the bus (not yet opened). */
+#define USB_CAN_STATE_ACTIVE 1  /**< Error-active (healthy). */
 #define USB_CAN_STATE_WARNING 2 /**< Error-warning. */
 #define USB_CAN_STATE_PASSIVE 3 /**< Error-passive. */
 #define USB_CAN_STATE_BUS_OFF 4 /**< Bus-off. */
@@ -91,67 +91,60 @@ typedef struct __attribute__((packed)) usb_can_bittiming
 {
     uint16_t brp;   /**< Baud rate prescaler: 1-256. */
     uint16_t tseg1; /**< Time segment 1 (prop + phase 1): 1-256 nominal, 1-32 data. */
-    uint8_t  tseg2; /**< Time segment 2 (phase 2): 1-128 nominal, 1-16 data. */
-    uint8_t  sjw;   /**< Sync jump width: 1-128 nominal, 1-16 data; must be <= tseg2. */
+    uint8_t tseg2;  /**< Time segment 2 (phase 2): 1-128 nominal, 1-16 data. */
+    uint8_t sjw;    /**< Sync jump width: 1-128 nominal, 1-16 data; must be <= tseg2. */
 } usb_can_bittiming_t;
 
 // ---- Bulk endpoints (EP1 IN / EP1 OUT) ------------------------------------
 
 /**
- * @brief Message type tag in usb_can_packet_t.type.
- * Determines which member of the payload union is valid.
+ * @brief Message type tag in usb_can_packet_header_t.type.
+ * Determines how the packet payload is interpreted.
  * Bulk OUT packets from the host are always USB_CAN_MSG_FRAME.
  */
-#define USB_CAN_MSG_FRAME    0x00 /**< CAN data frame; payload.frame is valid. */
-#define USB_CAN_MSG_ERROR    0x01 /**< Bus error event; payload.error is valid. */
-#define USB_CAN_MSG_TX_EVENT 0x02 /**< Transmit confirmation; payload.tx_event is valid (device->host only). */
-
-/**
- * @brief Start-of-frame marker; the first field of every bulk packet.
- *
- * Lets a desynchronised receiver re-align to a packet boundary: scan the byte
- * stream for this little-endian marker (0x55, 0xAA), then confirm the candidate
- * with the CRC before accepting the packet. USB bulk is lossless and ordered, so
- * this is only needed at session start or after a host-side partial read.
- */
-#define USB_CAN_SOF 0xAA55
+typedef enum usb_can_msg_type
+{
+    USB_CAN_MSG_FRAME = 0x00,    /**< CAN data frame; payload.frame is valid. */
+    USB_CAN_MSG_ERROR = 0x01,    /**< Bus error event; payload.error is valid. */
+    USB_CAN_MSG_TX_EVENT = 0x02, /**< Transmit confirmation; payload.tx_event is valid (device->host only). */
+} usb_can_msg_type_t;
 
 /**
  * @brief Bus error event payload.
- * Carried in usb_can_packet_t.frame.data when type == USB_CAN_MSG_ERROR.
+ * Carried as the bulk packet payload when type == USB_CAN_MSG_ERROR.
  * Fields mirror mcp251xfd_error_state_t (CiTREC) and mcp251xfd_diagnostics_t (CiBDIAG0-1).
  */
 typedef struct __attribute__((packed)) usb_can_error
 {
     /* Bus state — from CiTREC */
-    uint8_t  rec;               /**< Receive error counter (0-255). */
-    uint8_t  tec;               /**< Transmit error counter (0-255). */
-    uint8_t  error_warn;        /**< TEC or REC >= 96. */
-    uint8_t  rx_passive;        /**< REC >= 128 — receive error-passive. */
-    uint8_t  tx_passive;        /**< TEC >= 128 — transmit error-passive. */
-    uint8_t  bus_off;           /**< TEC > 255 — node is bus-off, no TX possible. */
-    uint8_t  rx_overflow;       /**< RX FIFO dropped at least one frame since last read. */
+    uint8_t rec;         /**< Receive error counter (0-255). */
+    uint8_t tec;         /**< Transmit error counter (0-255). */
+    uint8_t error_warn;  /**< TEC or REC >= 96. */
+    uint8_t rx_passive;  /**< REC >= 128 — receive error-passive. */
+    uint8_t tx_passive;  /**< TEC >= 128 — transmit error-passive. */
+    uint8_t bus_off;     /**< TEC > 255 — node is bus-off, no TX possible. */
+    uint8_t rx_overflow; /**< RX FIFO dropped at least one frame since last read. */
     /* Diagnostic counters — from CiBDIAG0-1, cleared on read */
-    uint8_t  nominal_rx_errors; /**< Nominal phase RX error count. */
-    uint8_t  nominal_tx_errors; /**< Nominal phase TX error count. */
-    uint8_t  data_rx_errors;    /**< Data phase RX error count. */
-    uint8_t  data_tx_errors;    /**< Data phase TX error count. */
+    uint8_t nominal_rx_errors;  /**< Nominal phase RX error count. */
+    uint8_t nominal_tx_errors;  /**< Nominal phase TX error count. */
+    uint8_t data_rx_errors;     /**< Data phase RX error count. */
+    uint8_t data_tx_errors;     /**< Data phase TX error count. */
     uint16_t error_frame_count; /**< Total error frames detected. */
     /* Per-type error flags */
-    uint8_t  nbit0_err;         /**< Nominal phase: dominant bit error. */
-    uint8_t  nbit1_err;         /**< Nominal phase: recessive bit error. */
-    uint8_t  nack_err;          /**< Nominal phase: ACK error. */
-    uint8_t  nform_err;         /**< Nominal phase: form error. */
-    uint8_t  nstuff_err;        /**< Nominal phase: stuff error. */
-    uint8_t  ncrc_err;          /**< Nominal phase: CRC error. */
-    uint8_t  dbit0_err;         /**< Data phase: dominant bit error. */
-    uint8_t  dbit1_err;         /**< Data phase: recessive bit error. */
-    uint8_t  dform_err;         /**< Data phase: form error. */
-    uint8_t  dstuff_err;        /**< Data phase: stuff error. */
-    uint8_t  dcrc_err;          /**< Data phase: CRC error. */
-    uint8_t  txbo_err;          /**< Node entered bus-off since last read. */
-    uint8_t  dlc_mismatch;      /**< Received DLC exceeded configured payload size. */
-    uint8_t  sw_overflow;       /**< Device dropped a frame/event because its software RX queue was full. */
+    uint8_t nbit0_err;    /**< Nominal phase: dominant bit error. */
+    uint8_t nbit1_err;    /**< Nominal phase: recessive bit error. */
+    uint8_t nack_err;     /**< Nominal phase: ACK error. */
+    uint8_t nform_err;    /**< Nominal phase: form error. */
+    uint8_t nstuff_err;   /**< Nominal phase: stuff error. */
+    uint8_t ncrc_err;     /**< Nominal phase: CRC error. */
+    uint8_t dbit0_err;    /**< Data phase: dominant bit error. */
+    uint8_t dbit1_err;    /**< Data phase: recessive bit error. */
+    uint8_t dform_err;    /**< Data phase: form error. */
+    uint8_t dstuff_err;   /**< Data phase: stuff error. */
+    uint8_t dcrc_err;     /**< Data phase: CRC error. */
+    uint8_t txbo_err;     /**< Node entered bus-off since last read. */
+    uint8_t dlc_mismatch; /**< Received DLC exceeded configured payload size. */
+    uint8_t sw_overflow;  /**< Device dropped a frame/event because its software RX queue was full. */
 } usb_can_error_t;
 
 /**
@@ -166,60 +159,75 @@ typedef struct __attribute__((packed)) usb_can_tx_event
 {
     uint32_t cookie; /**< Echo of the host's timestamp_us from the matching TX frame. */
     uint32_t id;     /**< Identifier of the transmitted frame. */
-    uint8_t  flags;  /**< Frame flags (EFF/FDF/BRS/ESI). Use can_frame_flags_t values. */
-    uint8_t  dlc;    /**< Data length code of the transmitted frame. */
+    uint8_t flags;   /**< Frame flags (EFF/FDF/BRS/ESI). Use can_frame_flags_t values. */
+    uint8_t dlc;     /**< Data length code of the transmitted frame. */
 } usb_can_tx_event_t;
 
 /**
- * @brief Wire packet for both bulk endpoints.
+ * @brief Wire framing for both bulk endpoints.
  *
- * EP1 OUT (host → device): sof must be USB_CAN_SOF, type must be USB_CAN_MSG_FRAME.
- *                          timestamp_us carries an opaque echo cookie returned in the
- *                          matching USB_CAN_MSG_TX_EVENT (0 if TX confirmation unused).
- * EP1 IN  (device → host): type determines which payload member to read.
+ * A packet is laid out (before framing) as:
  *
- * Every packet begins with sof (USB_CAN_SOF) so a receiver can re-align to a
- * packet boundary after desync; see USB_CAN_SOF. The crc field is a CRC-32
- * (IEEE 802.3) checksum of all preceding bytes in the packet (i.e.
- * offsetof(usb_can_packet_t, crc) bytes starting at sof, so the marker is
- * covered too). Receivers must discard packets where the computed CRC does not
- * match crc, and re-align to the next sof.
+ *   [ usb_can_packet_header_t ][ payload (payload_len bytes) ][ uint32_t crc ]
  *
- * Field order keeps every member naturally aligned; total size is a fixed 84 bytes.
+ * crc is a CRC-32 (IEEE 802.3) over the header and payload (everything before the
+ * crc). That whole buffer is then COBS-encoded and terminated with a single 0x00
+ * delimiter byte (see cobs.h). Because COBS guarantees the encoded bytes contain
+ * no 0x00, a receiver frames packets simply by splitting the stream on 0x00 — no
+ * start-of-frame marker or re-sync scan is needed. Receivers discard a packet
+ * whose decode fails or whose CRC does not match.
+ *
+ * Direction-specific notes:
+ *   EP1 OUT (host → device): type is always USB_CAN_MSG_FRAME; timestamp_us carries
+ *                            an opaque echo cookie returned in the matching TX_EVENT.
+ *   EP1 IN  (device → host): type selects how to interpret the payload.
+ *
+ * All multi-byte fields little-endian.
  */
-typedef struct __attribute__((packed)) usb_can_packet
+typedef struct __attribute__((packed)) usb_can_packet_header
 {
-    uint16_t sof;          /**< Start-of-frame marker, always USB_CAN_SOF. */
-    uint8_t  type;         /**< USB_CAN_MSG_* — determines which payload member is valid. */
-    uint8_t  _reserved;
+    uint8_t  type;         /**< USB_CAN_MSG_* — selects how to interpret the payload. */
     uint32_t timestamp_us; /**< RX/TX hardware timestamp; echo cookie on host TX frames. */
-    union {
-        can_frame_t        frame;    /**< Valid when type == USB_CAN_MSG_FRAME. */
-        usb_can_error_t    error;    /**< Valid when type == USB_CAN_MSG_ERROR. */
-        usb_can_tx_event_t tx_event; /**< Valid when type == USB_CAN_MSG_TX_EVENT. */
-    } payload;
-    uint32_t crc; /**< CRC-32 of all bytes before this field (includes sof). */
-} usb_can_packet_t;
+    uint16_t payload_len;  /**< Number of payload bytes following this header. */
+} usb_can_packet_header_t;
 
-/* The wire format is a fixed 84 bytes. A host that redefines this struct must
- * reproduce the same layout (note can_frame_t is padded to 72 bytes). */
-#if defined(__cplusplus)
-static_assert(sizeof(usb_can_packet_t) == 84, "usb_can_packet_t must be 84 bytes on the wire");
-#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(usb_can_packet_t) == 84, "usb_can_packet_t must be 84 bytes on the wire");
-#endif
-
-/** Computes the CRC for a packet about to be sent. Fills pkt->crc in-place. */
-static inline void usb_can_packet_set_crc(usb_can_packet_t *pkt)
+/**
+ * @brief Wire layout of a CAN frame payload (type == USB_CAN_MSG_FRAME).
+ *
+ * Variable length: only the first can_frame_get_length(dlc) data bytes are sent, so
+ * the payload occupies USB_CAN_FRAME_HEADER_SIZE + that length bytes (== payload_len).
+ * A remote frame carries no data bytes (payload_len == USB_CAN_FRAME_HEADER_SIZE).
+ */
+typedef struct __attribute__((packed)) usb_can_frame_wire
 {
-    pkt->crc = crc32_compute((const uint8_t *)pkt, offsetof(usb_can_packet_t, crc));
-}
+    uint32_t id;       /**< Frame identifier. */
+    uint8_t  flags;    /**< can_frame_flags_t bitfield (EFF/FDF/BRS/ESI). */
+    uint8_t  dlc;      /**< Data length code. */
+    uint8_t  data[64]; /**< Only the first (payload_len - 6) bytes are present on the wire. */
+} usb_can_frame_wire_t;
 
-/** Returns 1 if the packet CRC is valid, 0 if it is corrupt. */
-static inline int usb_can_packet_check_crc(const usb_can_packet_t *pkt)
-{
-    uint32_t computed = crc32_compute((const uint8_t *)pkt, offsetof(usb_can_packet_t, crc));
-    return computed == pkt->crc;
-}
+/* Wire-format sizes, in bytes. */
+#define USB_CAN_PACKET_HEADER_SIZE 7  /**< sizeof(packed usb_can_packet_header_t). */
+#define USB_CAN_FRAME_HEADER_SIZE  6  /**< id(4) + flags(1) + dlc(1), before data[]. */
+#define USB_CAN_CRC_SIZE           4  /**< Trailing CRC-32. */
+#define USB_CAN_MAX_DATA           64 /**< Largest CAN FD payload. */
+
+/** Largest payload: a full-length CAN FD frame. */
+#define USB_CAN_MAX_PAYLOAD (USB_CAN_FRAME_HEADER_SIZE + USB_CAN_MAX_DATA) /* 70 */
+
+/** Largest decoded packet: header + payload + CRC. */
+#define USB_CAN_MAX_DECODED \
+    (USB_CAN_PACKET_HEADER_SIZE + USB_CAN_MAX_PAYLOAD + USB_CAN_CRC_SIZE) /* 81 */
+
+/**
+ * Largest COBS-encoded packet including the 0x00 delimiter. Worst-case COBS adds
+ * one overhead byte per 254 input bytes plus a leading code byte; then +1 delimiter.
+ */
+#define USB_CAN_MAX_ENCODED (USB_CAN_MAX_DECODED + USB_CAN_MAX_DECODED / 254 + 2) /* 83 */
+
+_Static_assert(sizeof(usb_can_packet_header_t) == USB_CAN_PACKET_HEADER_SIZE,
+               "usb_can_packet_header_t must be 7 bytes to match the wire format");
+_Static_assert(offsetof(usb_can_frame_wire_t, data) == USB_CAN_FRAME_HEADER_SIZE,
+               "usb_can_frame_wire_t data must start at offset 6");
 
 #endif /* _USB_CAN_PROTOCOL_H_ */

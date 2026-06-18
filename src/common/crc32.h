@@ -3,7 +3,7 @@
  * @brief CRC-32 (IEEE 802.3) checksum.
  *
  * Shared between the RP2350 firmware and host-side drivers/tools.
- * Used to validate usb_can_packet_t transfers over the bulk endpoints.
+ * Used to validate the bulk-endpoint packets defined in usb_can_protocol.h.
  *
  * @author Leo Walker
  * @copyright (c) Leo Walker 2025 @ MIT License @cite MIT License

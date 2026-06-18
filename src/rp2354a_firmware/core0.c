@@ -435,82 +435,83 @@ static void service_can_tx(void)
 
 static void service_ipc(void)
 {
-    if (!multicore_fifo_rvalid())
-        return;
-
-    uint32_t cmd = multicore_fifo_pop_blocking();
-
-    switch (cmd)
+    core_event_t event;
+    while (core_event_pop(&core_event_queue_1_0, &event))
     {
-    case IPC_CMD_OPEN:
-        mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_NORMAL, 100000);
-        set_bus_state(CAN_BUS_STATE_ACTIVE);
-        break;
+        switch (event.event_id)
+        {
+        case IPC_CMD_OPEN:
+            mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_NORMAL, 100000);
+            set_bus_state(CAN_BUS_STATE_ACTIVE);
+            break;
 
-    case IPC_CMD_CLOSE:
-        mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_SLEEP, 100000);
-        set_bus_state(CAN_BUS_STATE_CONFIG);
-        break;
+        case IPC_CMD_CLOSE:
+            mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_SLEEP, 100000);
+            set_bus_state(CAN_BUS_STATE_CONFIG);
+            break;
 
-    case IPC_CMD_SET_MODE:
-    {
-        uint32_t mode = multicore_fifo_pop_blocking();
-        mcp251xfd_change_opmode(can_controller, (mcp251xfd_opmode_t)mode, 100000);
-        break;
-    }
+        case IPC_CMD_SET_MODE:
+        {
+            uint32_t mode;
+            memcpy(&mode, event.event_data, sizeof(mode));
+            mcp251xfd_change_opmode(can_controller, (mcp251xfd_opmode_t)mode, 100000);
+            break;
+        }
 
-    case IPC_CMD_SET_BITTIMING:
-    {
-        uint32_t w0 = multicore_fifo_pop_blocking();
-        uint32_t w1 = multicore_fifo_pop_blocking();
-        mcp251xfd_bit_timing_t nominal = {
-            .brp   = IPC_BITTIMING_UNPACK_BRP(w0),
-            .tseg1 = IPC_BITTIMING_UNPACK_TSEG1(w0),
-            .tseg2 = IPC_BITTIMING_UNPACK_TSEG2(w1),
-            .sjw   = IPC_BITTIMING_UNPACK_SJW(w1),
-        };
-        // Bit-timing registers are writable only in config mode; stay there and let
-        // IPC_CMD_OPEN return to NORMAL when the host brings the interface up.
-        mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_CONFIG, 100000);
-        mcp251xfd_set_bit_timing(can_controller, &nominal, NULL);
-        break;
-    }
+        case IPC_CMD_SET_BITTIMING:
+        {
+            usb_can_bittiming_t bt;
+            memcpy(&bt, event.event_data, sizeof(bt));
+            mcp251xfd_bit_timing_t nominal = {
+                .brp   = bt.brp,
+                .tseg1 = bt.tseg1,
+                .tseg2 = bt.tseg2,
+                .sjw   = bt.sjw,
+            };
+            // Bit-timing registers are writable only in config mode; stay there and let
+            // IPC_CMD_OPEN return to NORMAL when the host brings the interface up.
+            mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_CONFIG, 100000);
+            mcp251xfd_set_bit_timing(can_controller, &nominal, NULL);
+            break;
+        }
 
-    case IPC_CMD_SET_DATA_BITTIMING:
-    {
-        uint32_t w0 = multicore_fifo_pop_blocking();
-        uint32_t w1 = multicore_fifo_pop_blocking();
-        mcp251xfd_bit_timing_t data = {
-            .brp   = IPC_BITTIMING_UNPACK_BRP(w0),
-            .tseg1 = IPC_BITTIMING_UNPACK_TSEG1(w0),
-            .tseg2 = IPC_BITTIMING_UNPACK_TSEG2(w1),
-            .sjw   = IPC_BITTIMING_UNPACK_SJW(w1),
-        };
-        mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_CONFIG, 100000);
-        mcp251xfd_set_bit_timing(can_controller, NULL, &data);
-        break;
-    }
+        case IPC_CMD_SET_DATA_BITTIMING:
+        {
+            usb_can_bittiming_t bt;
+            memcpy(&bt, event.event_data, sizeof(bt));
+            mcp251xfd_bit_timing_t data = {
+                .brp   = bt.brp,
+                .tseg1 = bt.tseg1,
+                .tseg2 = bt.tseg2,
+                .sjw   = bt.sjw,
+            };
+            mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_CONFIG, 100000);
+            mcp251xfd_set_bit_timing(can_controller, NULL, &data);
+            break;
+        }
 
-    case IPC_CMD_SET_TERMINATION:
-    {
-        uint32_t enable = multicore_fifo_pop_blocking();
-        gpio_put(GPIO_CAN_120R_ENABLE, enable ? 1 : 0);
-        g_device_status.termination = enable ? 1 : 0;
-        break;
-    }
+        case IPC_CMD_SET_TERMINATION:
+        {
+            uint32_t enable;
+            memcpy(&enable, event.event_data, sizeof(enable));
+            gpio_put(GPIO_CAN_120R_ENABLE, enable ? 1 : 0);
+            g_device_status.termination = enable ? 1 : 0;
+            break;
+        }
 
-    case IPC_CMD_RESTART:
-        // Host-requested recovery from bus-off (blocks briefly until the controller
-        // completes the CAN recovery sequence; restart is rare and intentional).
-        mcp251xfd_recover_bus_off(can_controller, 200000);
-        tx_cookie_reset();
-        g_device_status.tec = 0;
-        g_device_status.rec = 0;
-        set_bus_state(CAN_BUS_STATE_ACTIVE);
-        break;
+        case IPC_CMD_RESTART:
+            // Host-requested recovery from bus-off (blocks briefly until the controller
+            // completes the CAN recovery sequence; restart is rare and intentional).
+            mcp251xfd_recover_bus_off(can_controller, 200000);
+            tx_cookie_reset();
+            g_device_status.tec = 0;
+            g_device_status.rec = 0;
+            set_bus_state(CAN_BUS_STATE_ACTIVE);
+            break;
 
-    default:
-        break;
+        default:
+            break;
+        }
     }
 }
 

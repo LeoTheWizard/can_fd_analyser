@@ -16,9 +16,134 @@
 #include <tusb.h>
 #include <pico/multicore.h>
 
+#include "cobs.h"
+
 void usb_can_init(void)
 {
     tusb_init();
+}
+
+// Serialise a CAN message into a decoded packet (header + payload + CRC-32).
+// Returns the decoded length, or 0 if the message type is unknown.
+static size_t encode_message(const can_message_t *msg, uint8_t *buf)
+{
+    usb_can_packet_header_t header = {
+        .type         = (uint8_t)msg->type,
+        .timestamp_us = (uint32_t)msg->timestamp,
+    };
+
+    uint8_t *payload = buf + USB_CAN_PACKET_HEADER_SIZE;
+    uint16_t payload_len;
+
+    switch (msg->type)
+    {
+    case CAN_MSG_FRAME:
+    {
+        uint8_t data_len = can_frame_get_length(&msg->frame);
+        usb_can_frame_wire_t wire = {
+            .id    = msg->frame.id,
+            .flags = msg->frame.flags,
+            .dlc   = msg->frame.dlc,
+        };
+        memcpy(payload, &wire, USB_CAN_FRAME_HEADER_SIZE);
+        memcpy(payload + USB_CAN_FRAME_HEADER_SIZE, msg->frame.data, data_len);
+        payload_len = USB_CAN_FRAME_HEADER_SIZE + data_len;
+        break;
+    }
+    case CAN_MSG_ERROR:
+        memcpy(payload, &msg->error, sizeof(msg->error));
+        payload_len = sizeof(msg->error);
+        break;
+    case CAN_MSG_TX_EVENT:
+        memcpy(payload, &msg->tx_event, sizeof(msg->tx_event));
+        payload_len = sizeof(msg->tx_event);
+        break;
+    default:
+        return 0;
+    }
+
+    header.payload_len = payload_len;
+    memcpy(buf, &header, USB_CAN_PACKET_HEADER_SIZE);
+
+    size_t decoded_len = USB_CAN_PACKET_HEADER_SIZE + payload_len;
+    uint32_t crc = crc32_compute(buf, decoded_len);
+    memcpy(buf + decoded_len, &crc, USB_CAN_CRC_SIZE);
+    return decoded_len + USB_CAN_CRC_SIZE;
+}
+
+// Parse a decoded packet (already CRC- and length-checked elsewhere) and, if it is
+// a CAN frame, push it onto the TX queue.
+static void handle_rx_packet(const uint8_t *buf, size_t len, can_queue_t *tx_queue)
+{
+    if (len < USB_CAN_PACKET_HEADER_SIZE + USB_CAN_CRC_SIZE)
+        return;
+
+    usb_can_packet_header_t header;
+    memcpy(&header, buf, USB_CAN_PACKET_HEADER_SIZE);
+
+    // The payload length must account for exactly header + payload + CRC.
+    if ((size_t)USB_CAN_PACKET_HEADER_SIZE + header.payload_len + USB_CAN_CRC_SIZE != len)
+        return;
+
+    size_t body_len = USB_CAN_PACKET_HEADER_SIZE + header.payload_len;
+    uint32_t crc;
+    memcpy(&crc, buf + body_len, USB_CAN_CRC_SIZE);
+    if (crc32_compute(buf, body_len) != crc)
+        return;
+
+    // The host only ever sends frames to transmit.
+    if (header.type != USB_CAN_MSG_FRAME ||
+        header.payload_len < USB_CAN_FRAME_HEADER_SIZE)
+        return;
+
+    size_t data_len = header.payload_len - USB_CAN_FRAME_HEADER_SIZE;
+    if (data_len > USB_CAN_MAX_DATA)
+        return;
+
+    usb_can_frame_wire_t wire;
+    memcpy(&wire, buf + USB_CAN_PACKET_HEADER_SIZE, USB_CAN_FRAME_HEADER_SIZE);
+
+    can_message_t out = {
+        .timestamp = header.timestamp_us,
+        .type      = CAN_MSG_FRAME,
+        .frame = {
+            .id    = wire.id,
+            .flags = wire.flags,
+            .dlc   = wire.dlc,
+        },
+    };
+    memcpy(out.frame.data, buf + USB_CAN_PACKET_HEADER_SIZE + USB_CAN_FRAME_HEADER_SIZE,
+           data_len);
+    can_queue_push(tx_queue, &out);
+}
+
+// Feed one received byte into the COBS frame assembler. On a 0x00 delimiter the
+// accumulated frame is decoded, validated and dispatched. An oversized frame is
+// dropped until the next delimiter so the stream re-syncs cleanly.
+static void rx_assemble_byte(uint8_t b, can_queue_t *tx_queue)
+{
+    static uint8_t encoded[USB_CAN_MAX_ENCODED];
+    static size_t encoded_len;
+    static bool overflow;
+
+    if (b == 0x00)
+    {
+        if (!overflow && encoded_len > 0)
+        {
+            uint8_t decoded[USB_CAN_MAX_DECODED];
+            size_t decoded_len = cobs_decode(encoded, encoded_len, decoded);
+            if (decoded_len > 0)
+                handle_rx_packet(decoded, decoded_len, tx_queue);
+        }
+        encoded_len = 0;
+        overflow = false;
+        return;
+    }
+
+    if (encoded_len < sizeof(encoded))
+        encoded[encoded_len++] = b;
+    else
+        overflow = true;
 }
 
 void usb_can_task(can_queue_t *rx_queue, can_queue_t *tx_queue)
@@ -28,66 +153,46 @@ void usb_can_task(can_queue_t *rx_queue, can_queue_t *tx_queue)
     if (!tud_vendor_mounted())
         return;
 
-    // Device → Host: drain the CAN RX queue into the USB bulk IN FIFO.
+    // Device → Host: drain the CAN RX queue, COBS-framing each packet onto bulk IN.
     can_message_t msg;
-    while (tud_vendor_write_available() >= sizeof(usb_can_packet_t) &&
+    while (tud_vendor_write_available() >= USB_CAN_MAX_ENCODED &&
            can_queue_pop(rx_queue, &msg) == 0)
     {
-        usb_can_packet_t pkt = {
-            .sof          = USB_CAN_SOF,
-            .type         = (uint8_t)msg.type,
-            ._reserved    = 0,
-            .timestamp_us = (uint32_t)msg.timestamp,
-        };
+        uint8_t decoded[USB_CAN_MAX_DECODED];
+        size_t decoded_len = encode_message(&msg, decoded);
+        if (decoded_len == 0)
+            continue;
 
-        if (msg.type == CAN_MSG_FRAME)
-            pkt.payload.frame = msg.frame;
-        else if (msg.type == CAN_MSG_ERROR)
-            pkt.payload.error = msg.error;
-        else if (msg.type == CAN_MSG_TX_EVENT)
-            pkt.payload.tx_event = msg.tx_event;
-
-        usb_can_packet_set_crc(&pkt);
-        tud_vendor_write(&pkt, sizeof(pkt));
+        uint8_t encoded[USB_CAN_MAX_ENCODED];
+        size_t encoded_len = cobs_encode(decoded, decoded_len, encoded);
+        encoded[encoded_len++] = 0x00; // Frame delimiter.
+        tud_vendor_write(encoded, encoded_len);
     }
     tud_vendor_write_flush();
 
-    // Host → Device: read complete USB packets and push onto the CAN TX queue.
-    while (tud_vendor_available() >= sizeof(usb_can_packet_t))
-    {
-        // Re-align to the start-of-frame marker: drop any leading byte that is not
-        // the low byte of USB_CAN_SOF so a desynced stream heals itself.
-        uint8_t head;
-        if (!tud_vendor_peek(&head))
-            break;
-        if (head != (uint8_t)(USB_CAN_SOF & 0xFFu))
-        {
-            uint8_t discard;
-            tud_vendor_read(&discard, 1);
-            continue;
-        }
-
-        usb_can_packet_t pkt;
-        if (tud_vendor_read(&pkt, sizeof(pkt)) != sizeof(pkt))
-            break;
-
-        // Reject a false marker match or corruption; the next iteration re-aligns.
-        if (pkt.sof != USB_CAN_SOF || !usb_can_packet_check_crc(&pkt))
-            continue;
-
-        can_message_t out = {
-            .timestamp = pkt.timestamp_us,
-            .type      = CAN_MSG_FRAME,
-            .frame     = pkt.payload.frame,
-        };
-        can_queue_push(tx_queue, &out);
-    }
+    // Host → Device: feed the incoming byte stream through the COBS assembler.
+    uint8_t chunk[64];
+    uint32_t n;
+    while ((n = tud_vendor_read(chunk, sizeof(chunk))) > 0)
+        for (uint32_t i = 0; i < n; i++)
+            rx_assemble_byte(chunk[i], tx_queue);
 }
 
 // ---- TinyUSB control request callback --------------------------------------
 
 // Staging buffer for the SET_BITTIMING / SET_DATA_BITTIMING control data stage.
 static usb_can_bittiming_t pending_bittiming;
+
+// Post a command event to core 0. data/len carry the command payload (NULL/0 for
+// payload-less commands). Drops the event only if the queue is full, which cannot
+// happen in practice: core 0 drains the queue every loop and config commands are rare.
+static void post_core_event(uint32_t event_id, const void *data, size_t len)
+{
+    core_event_t event = {.event_id = event_id};
+    if (data != NULL && len > 0)
+        memcpy(event.event_data, data, len);
+    core_event_push(&core_event_queue_1_0, &event);
+}
 
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
                                 tusb_control_request_t const *request)
@@ -103,7 +208,7 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
             // Drop any stale host→device bytes buffered before this session so the
             // first post-open packet starts on a clean frame boundary.
             tud_vendor_read_flush();
-            multicore_fifo_push_blocking(IPC_CMD_OPEN);
+            post_core_event(IPC_CMD_OPEN, NULL, 0);
             return tud_control_status(rhport, request);
         }
         break;
@@ -111,7 +216,7 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
     case USB_CAN_REQ_CLOSE:
         if (stage == CONTROL_STAGE_SETUP)
         {
-            multicore_fifo_push_blocking(IPC_CMD_CLOSE);
+            post_core_event(IPC_CMD_CLOSE, NULL, 0);
             return tud_control_status(rhport, request);
         }
         break;
@@ -121,13 +226,8 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
             return tud_control_xfer(rhport, request, &pending_bittiming,
                                     sizeof(pending_bittiming));
         if (stage == CONTROL_STAGE_ACK)
-        {
-            multicore_fifo_push_blocking(IPC_CMD_SET_BITTIMING);
-            multicore_fifo_push_blocking(IPC_BITTIMING_PACK_W0(pending_bittiming.brp,
-                                                              pending_bittiming.tseg1));
-            multicore_fifo_push_blocking(IPC_BITTIMING_PACK_W1(pending_bittiming.tseg2,
-                                                              pending_bittiming.sjw));
-        }
+            post_core_event(IPC_CMD_SET_BITTIMING, &pending_bittiming,
+                            sizeof(pending_bittiming));
         break;
 
     case USB_CAN_REQ_SET_DATA_BITTIMING:
@@ -135,20 +235,15 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
             return tud_control_xfer(rhport, request, &pending_bittiming,
                                     sizeof(pending_bittiming));
         if (stage == CONTROL_STAGE_ACK)
-        {
-            multicore_fifo_push_blocking(IPC_CMD_SET_DATA_BITTIMING);
-            multicore_fifo_push_blocking(IPC_BITTIMING_PACK_W0(pending_bittiming.brp,
-                                                              pending_bittiming.tseg1));
-            multicore_fifo_push_blocking(IPC_BITTIMING_PACK_W1(pending_bittiming.tseg2,
-                                                              pending_bittiming.sjw));
-        }
+            post_core_event(IPC_CMD_SET_DATA_BITTIMING, &pending_bittiming,
+                            sizeof(pending_bittiming));
         break;
 
     case USB_CAN_REQ_SET_MODE:
         if (stage == CONTROL_STAGE_SETUP)
         {
-            multicore_fifo_push_blocking(IPC_CMD_SET_MODE);
-            multicore_fifo_push_blocking((uint32_t)request->wValue);
+            uint32_t mode = (uint32_t)request->wValue;
+            post_core_event(IPC_CMD_SET_MODE, &mode, sizeof(mode));
             return tud_control_status(rhport, request);
         }
         break;
@@ -156,8 +251,8 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
     case USB_CAN_REQ_SET_TERMINATION:
         if (stage == CONTROL_STAGE_SETUP)
         {
-            multicore_fifo_push_blocking(IPC_CMD_SET_TERMINATION);
-            multicore_fifo_push_blocking((uint32_t)request->wValue);
+            uint32_t enable = (uint32_t)request->wValue;
+            post_core_event(IPC_CMD_SET_TERMINATION, &enable, sizeof(enable));
             return tud_control_status(rhport, request);
         }
         break;
@@ -165,7 +260,7 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
     case USB_CAN_REQ_RESTART:
         if (stage == CONTROL_STAGE_SETUP)
         {
-            multicore_fifo_push_blocking(IPC_CMD_RESTART);
+            post_core_event(IPC_CMD_RESTART, NULL, 0);
             return tud_control_status(rhport, request);
         }
         break;
@@ -199,7 +294,7 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
 void tud_suspend_cb(bool remote_wakeup_en)
 {
     (void)remote_wakeup_en;
-    multicore_fifo_push_blocking(IPC_CMD_CLOSE);
+    post_core_event(IPC_CMD_CLOSE, NULL, 0);
 }
 
 void tud_resume_cb(void)

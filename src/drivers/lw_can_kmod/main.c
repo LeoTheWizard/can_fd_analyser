@@ -3,12 +3,13 @@
  * lw_can — SocketCAN driver for the LW USB CAN-FD module.
  *
  * Data path:
- *   RX  — a bulk-IN URB streams 84-byte packets; a byte-wise assembler re-syncs on
- *         the SOF marker, validates CRC, and dispatches frames, bus-error events and
- *         transmit confirmations.
- *   TX  — ndo_start_xmit builds a packet (sof + crc), stores the skb in an echo slot
- *         and tags the packet with that slot as the cookie, then submits a bulk-OUT
- *         URB. The echo is completed when the device returns a matching TX_EVENT.
+ *   RX  — a bulk-IN URB streams COBS-framed packets; a byte-wise assembler collects
+ *         bytes up to each 0x00 delimiter, COBS-decodes the frame, validates CRC, and
+ *         dispatches frames, bus-error events and transmit confirmations.
+ *   TX  — ndo_start_xmit builds a packet (header + payload + crc), COBS-encodes it
+ *         with a trailing 0x00 delimiter, stores the skb in an echo slot and tags the
+ *         packet with that slot as the cookie, then submits a bulk-OUT URB. The echo
+ *         is completed when the device returns a matching TX_EVENT.
  *
  * Author: Leo Walker
  */
@@ -49,12 +50,11 @@ struct lw_can {
 	struct usb_anchor rx_submitted;
 	struct usb_anchor tx_submitted;
 
-	/* RX byte-stream assembler (single RX URB, so no locking needed). */
-	union {
-		struct lw_can_packet pkt;
-		u8 bytes[sizeof(struct lw_can_packet)];
-	} rx_asm;
-	u32 rx_asm_len;
+	/* RX byte-stream assembler (single RX URB, so no locking needed). Collects
+	 * COBS-encoded bytes up to the next 0x00 delimiter. */
+	u8   rx_enc[LW_CAN_MAX_ENCODED];
+	u32  rx_enc_len;
+	bool rx_overflow;
 
 	struct lw_can_tx_context tx_contexts[LW_CAN_MAX_TX_URBS];
 	spinlock_t tx_ctx_lock;
@@ -94,11 +94,61 @@ static const struct can_bittiming_const lw_can_data_bittiming_const = {
 	.brp_inc   = 1,
 };
 
-/* CRC-32 (IEEE 802.3) over every byte before the crc field, matching the firmware. */
-static u32 lw_can_crc(const struct lw_can_packet *pkt)
+/* CRC-32 (IEEE 802.3) over the decoded header+payload, matching the firmware. */
+static u32 lw_can_crc(const u8 *buf, size_t len)
 {
-	return crc32_le(~0u, (const u8 *)pkt,
-			offsetof(struct lw_can_packet, crc)) ^ ~0u;
+	return crc32_le(~0u, buf, len) ^ ~0u;
+}
+
+/* ---- COBS framing -------------------------------------------------------- */
+
+/* Encode src into dst (no 0x00 bytes); caller appends the 0x00 delimiter. dst
+ * must hold at least LW_CAN_MAX_ENCODED bytes. Returns the encoded length. */
+static size_t lw_can_cobs_encode(const u8 *src, size_t len, u8 *dst)
+{
+	size_t read_idx = 0, write_idx = 1, code_idx = 0;
+	u8 code = 1;
+
+	while (read_idx < len) {
+		if (src[read_idx] == 0) {
+			dst[code_idx] = code;
+			code = 1;
+			code_idx = write_idx++;
+			read_idx++;
+		} else {
+			dst[write_idx++] = src[read_idx++];
+			if (++code == 0xFF) {
+				dst[code_idx] = code;
+				code = 1;
+				code_idx = write_idx++;
+			}
+		}
+	}
+	dst[code_idx] = code;
+	return write_idx;
+}
+
+/* Decode src (delimiter already stripped) into dst. Returns the decoded length,
+ * or 0 if src is malformed (embedded zero or truncated run). */
+static size_t lw_can_cobs_decode(const u8 *src, size_t len, u8 *dst)
+{
+	size_t read_idx = 0, write_idx = 0;
+
+	while (read_idx < len) {
+		u8 i, code = src[read_idx];
+
+		if (code == 0)
+			return 0;
+		read_idx++;
+		for (i = 1; i < code; i++) {
+			if (read_idx >= len)
+				return 0;
+			dst[write_idx++] = src[read_idx++];
+		}
+		if (code != 0xFF && read_idx < len)
+			dst[write_idx++] = 0;
+	}
+	return write_idx;
 }
 
 /* ---- Control transfers --------------------------------------------------- */
@@ -210,21 +260,37 @@ static void lw_can_flush_tx_contexts(struct lw_can *priv)
 
 /* ---- RX path ------------------------------------------------------------- */
 
-static void lw_can_rx_frame(struct lw_can *priv, const struct lw_can_packet *pkt)
+static void lw_can_rx_frame(struct lw_can *priv, const u8 *payload, u16 payload_len)
 {
 	struct net_device *netdev = priv->netdev;
-	const struct lw_can_frame *f = &pkt->payload.frame;
+	struct lw_can_frame_wire f;
 	struct sk_buff *skb;
 	struct canfd_frame *cfd;
 	struct can_frame *cf;
-	bool rtr = f->flags & LW_CAN_FLAG_RTR;          /* classic-only remote request */
-	bool fd = (f->flags & LW_CAN_FLAG_FDF) && !rtr;
-	bool eff = f->flags & LW_CAN_FLAG_EFF;
-	u32 can_id = le32_to_cpu(f->id) | (eff ? CAN_EFF_FLAG : 0);
+	u8 wire_data_len;
+	bool rtr, fd, eff;
+	u32 can_id;
 	u8 len;
 
+	if (payload_len < LW_CAN_FRAME_HEADER_SIZE)
+		return;
+	wire_data_len = payload_len - LW_CAN_FRAME_HEADER_SIZE;
+	if (wire_data_len > LW_CAN_MAX_DATA)
+		return;
+
+	/* Copy the fixed header and the present data bytes; zero the remainder so a
+	 * skb len derived from dlc never exposes stale stack data. */
+	memset(&f, 0, sizeof(f));
+	memcpy(&f, payload, LW_CAN_FRAME_HEADER_SIZE);
+	memcpy(f.data, payload + LW_CAN_FRAME_HEADER_SIZE, wire_data_len);
+
+	rtr = f.flags & LW_CAN_FLAG_RTR;          /* classic-only remote request */
+	fd = (f.flags & LW_CAN_FLAG_FDF) && !rtr;
+	eff = f.flags & LW_CAN_FLAG_EFF;
+	can_id = le32_to_cpu(f.id) | (eff ? CAN_EFF_FLAG : 0);
+
 	if (fd) {
-		len = can_fd_dlc2len(f->dlc);
+		len = can_fd_dlc2len(f.dlc);
 		skb = alloc_canfd_skb(netdev, &cfd);
 		if (!skb) {
 			netdev->stats.rx_dropped++;
@@ -232,13 +298,13 @@ static void lw_can_rx_frame(struct lw_can *priv, const struct lw_can_packet *pkt
 		}
 		cfd->can_id = can_id;
 		cfd->len = len;
-		if (f->flags & LW_CAN_FLAG_BRS)
+		if (f.flags & LW_CAN_FLAG_BRS)
 			cfd->flags |= CANFD_BRS;
-		if (f->flags & LW_CAN_FLAG_ESI)
+		if (f.flags & LW_CAN_FLAG_ESI)
 			cfd->flags |= CANFD_ESI;
-		memcpy(cfd->data, f->data, len);
+		memcpy(cfd->data, f.data, len);
 	} else {
-		len = can_cc_dlc2len(f->dlc);
+		len = can_cc_dlc2len(f.dlc);
 		skb = alloc_can_skb(netdev, &cf);
 		if (!skb) {
 			netdev->stats.rx_dropped++;
@@ -249,7 +315,7 @@ static void lw_can_rx_frame(struct lw_can *priv, const struct lw_can_packet *pkt
 		if (rtr)
 			cf->can_id |= CAN_RTR_FLAG; /* remote frame: id + dlc, no data */
 		else
-			memcpy(cf->data, f->data, len);
+			memcpy(cf->data, f.data, len);
 	}
 
 	netdev->stats.rx_packets++;
@@ -257,13 +323,18 @@ static void lw_can_rx_frame(struct lw_can *priv, const struct lw_can_packet *pkt
 	netif_rx(skb);
 }
 
-static void lw_can_rx_error(struct lw_can *priv, const struct lw_can_packet *pkt)
+static void lw_can_rx_error(struct lw_can *priv, const u8 *payload, u16 payload_len)
 {
 	struct net_device *netdev = priv->netdev;
-	const struct lw_can_error *e = &pkt->payload.error;
+	struct lw_can_error error;
+	const struct lw_can_error *e = &error;
 	enum can_state tx_state, rx_state;
 	struct can_frame *cf;
 	struct sk_buff *skb;
+
+	if (payload_len < sizeof(error))
+		return;
+	memcpy(&error, payload, sizeof(error));
 
 	if (e->bus_off) {
 		tx_state = rx_state = CAN_STATE_BUS_OFF;
@@ -309,10 +380,16 @@ static void lw_can_rx_error(struct lw_can *priv, const struct lw_can_packet *pkt
 	netif_rx(skb);
 }
 
-static void lw_can_rx_tx_event(struct lw_can *priv, const struct lw_can_packet *pkt)
+static void lw_can_rx_tx_event(struct lw_can *priv, const u8 *payload, u16 payload_len)
 {
 	struct net_device *netdev = priv->netdev;
-	u32 cookie = le32_to_cpu(pkt->payload.tx_event.cookie);
+	struct lw_can_tx_event ev;
+	u32 cookie;
+
+	if (payload_len < sizeof(ev))
+		return;
+	memcpy(&ev, payload, sizeof(ev));
+	cookie = le32_to_cpu(ev.cookie);
 
 	if (cookie >= LW_CAN_MAX_TX_URBS) {
 		netdev_warn_once(netdev, "TX event with bad cookie %u\n", cookie);
@@ -328,44 +405,69 @@ static void lw_can_rx_tx_event(struct lw_can *priv, const struct lw_can_packet *
 	netif_wake_queue(netdev);
 }
 
-static void lw_can_handle_packet(struct lw_can *priv, const struct lw_can_packet *pkt)
+/* Validate a COBS-decoded packet (length + CRC) and dispatch by type. */
+static void lw_can_handle_packet(struct lw_can *priv, const u8 *buf, size_t len)
 {
-	switch (pkt->type) {
+	struct lw_can_packet_header hdr;
+	const u8 *payload;
+	u16 payload_len;
+	size_t body_len;
+	__le32 crc_le;
+
+	if (len < LW_CAN_PACKET_HEADER_SIZE + LW_CAN_CRC_SIZE)
+		return;
+
+	memcpy(&hdr, buf, sizeof(hdr));
+	payload_len = le16_to_cpu(hdr.payload_len);
+	body_len = LW_CAN_PACKET_HEADER_SIZE + payload_len;
+
+	/* payload_len must account for exactly header + payload + CRC. */
+	if (body_len + LW_CAN_CRC_SIZE != len)
+		return;
+
+	memcpy(&crc_le, buf + body_len, LW_CAN_CRC_SIZE);
+	if (lw_can_crc(buf, body_len) != le32_to_cpu(crc_le))
+		return;
+
+	payload = buf + LW_CAN_PACKET_HEADER_SIZE;
+
+	switch (hdr.type) {
 	case LW_CAN_MSG_FRAME:
-		lw_can_rx_frame(priv, pkt);
+		lw_can_rx_frame(priv, payload, payload_len);
 		break;
 	case LW_CAN_MSG_ERROR:
-		lw_can_rx_error(priv, pkt);
+		lw_can_rx_error(priv, payload, payload_len);
 		break;
 	case LW_CAN_MSG_TX_EVENT:
-		lw_can_rx_tx_event(priv, pkt);
+		lw_can_rx_tx_event(priv, payload, payload_len);
 		break;
 	default:
 		break;
 	}
 }
 
-/* Feed one received byte into the packet assembler, re-syncing on SOF. */
+/* Feed one received byte into the COBS frame assembler. On a 0x00 delimiter the
+ * accumulated frame is decoded, validated and dispatched. An oversized frame is
+ * dropped until the next delimiter so the stream re-syncs cleanly. */
 static void lw_can_rx_byte(struct lw_can *priv, u8 b)
 {
-	priv->rx_asm.bytes[priv->rx_asm_len++] = b;
-
-	if (priv->rx_asm_len == 1 && b != (LW_CAN_SOF & 0xFF)) {
-		priv->rx_asm_len = 0;
+	if (b == 0x00) {
+		if (!priv->rx_overflow && priv->rx_enc_len > 0) {
+			u8 decoded[LW_CAN_MAX_DECODED];
+			size_t n = lw_can_cobs_decode(priv->rx_enc,
+						      priv->rx_enc_len, decoded);
+			if (n > 0)
+				lw_can_handle_packet(priv, decoded, n);
+		}
+		priv->rx_enc_len = 0;
+		priv->rx_overflow = false;
 		return;
 	}
-	if (priv->rx_asm_len == 2 && b != (LW_CAN_SOF >> 8)) {
-		/* Second byte wrong: this byte may itself start a new SOF. */
-		priv->rx_asm.bytes[0] = b;
-		priv->rx_asm_len = (b == (LW_CAN_SOF & 0xFF)) ? 1 : 0;
-		return;
-	}
-	if (priv->rx_asm_len < sizeof(struct lw_can_packet))
-		return;
 
-	if (lw_can_crc(&priv->rx_asm.pkt) == le32_to_cpu(priv->rx_asm.pkt.crc))
-		lw_can_handle_packet(priv, &priv->rx_asm.pkt);
-	priv->rx_asm_len = 0;
+	if (priv->rx_enc_len < sizeof(priv->rx_enc))
+		priv->rx_enc[priv->rx_enc_len++] = b;
+	else
+		priv->rx_overflow = true;
 }
 
 static void lw_can_read_bulk_callback(struct urb *urb)
@@ -444,7 +546,8 @@ static int lw_can_start_rx(struct lw_can *priv)
 
 	/* The URB is held by the anchor; drop our local reference. */
 	usb_free_urb(urb);
-	priv->rx_asm_len = 0;
+	priv->rx_enc_len = 0;
+	priv->rx_overflow = false;
 	return 0;
 }
 
@@ -477,8 +580,11 @@ static netdev_tx_t lw_can_start_xmit(struct sk_buff *skb,
 	struct lw_can *priv = netdev_priv(netdev);
 	struct canfd_frame *cfd = (struct canfd_frame *)skb->data;
 	struct lw_can_tx_context *ctx;
-	struct lw_can_packet *pkt;
 	struct urb *urb;
+	u8 decoded[LW_CAN_MAX_DECODED];
+	u8 encoded[LW_CAN_MAX_ENCODED];
+	size_t decoded_len, enc_len;
+	u8 *buf;
 	bool fd, eff, rtr;
 	int err;
 
@@ -492,48 +598,69 @@ static netdev_tx_t lw_can_start_xmit(struct sk_buff *skb,
 		return NETDEV_TX_BUSY;
 	}
 
-	urb = usb_alloc_urb(0, GFP_ATOMIC);
-	if (!urb)
-		goto err_free_ctx;
-
-	pkt = usb_alloc_coherent(priv->udev, sizeof(*pkt), GFP_ATOMIC,
-				 &urb->transfer_dma);
-	if (!pkt)
-		goto err_free_urb;
-
 	fd = can_is_canfd_skb(skb);
 	eff = cfd->can_id & CAN_EFF_FLAG;
 	rtr = !fd && (cfd->can_id & CAN_RTR_FLAG); /* remote request: classic only */
 
-	memset(pkt, 0, sizeof(*pkt));
-	pkt->sof = cpu_to_le16(LW_CAN_SOF);
-	pkt->type = LW_CAN_MSG_FRAME;
-	pkt->timestamp_us = cpu_to_le32(ctx->echo_index); /* echo cookie */
-	pkt->payload.frame.id =
-		cpu_to_le32(cfd->can_id & (eff ? CAN_EFF_MASK : CAN_SFF_MASK));
-	pkt->payload.frame.flags = eff ? LW_CAN_FLAG_EFF : 0;
-	if (fd) {
-		pkt->payload.frame.flags |= LW_CAN_FLAG_FDF;
-		if (cfd->flags & CANFD_BRS)
-			pkt->payload.frame.flags |= LW_CAN_FLAG_BRS;
-		if (cfd->flags & CANFD_ESI)
-			pkt->payload.frame.flags |= LW_CAN_FLAG_ESI;
-		pkt->payload.frame.dlc = can_fd_len2dlc(cfd->len);
-	} else {
-		pkt->payload.frame.dlc = cfd->len; /* classic: len == dlc (0-8) */
+	/* Build the decoded packet: header + frame payload + CRC. */
+	{
+		struct lw_can_packet_header hdr;
+		struct lw_can_frame_wire wire;
+		u8 data_len = rtr ? 0 : cfd->len;
+		u16 payload_len = LW_CAN_FRAME_HEADER_SIZE + data_len;
+		size_t body_len = LW_CAN_PACKET_HEADER_SIZE + payload_len;
+		__le32 crc_le;
+
+		hdr.type = LW_CAN_MSG_FRAME;
+		hdr.timestamp_us = cpu_to_le32(ctx->echo_index); /* echo cookie */
+		hdr.payload_len = cpu_to_le16(payload_len);
+		memcpy(decoded, &hdr, LW_CAN_PACKET_HEADER_SIZE);
+
+		memset(&wire, 0, sizeof(wire));
+		wire.id = cpu_to_le32(cfd->can_id & (eff ? CAN_EFF_MASK : CAN_SFF_MASK));
+		wire.flags = eff ? LW_CAN_FLAG_EFF : 0;
+		if (fd) {
+			wire.flags |= LW_CAN_FLAG_FDF;
+			if (cfd->flags & CANFD_BRS)
+				wire.flags |= LW_CAN_FLAG_BRS;
+			if (cfd->flags & CANFD_ESI)
+				wire.flags |= LW_CAN_FLAG_ESI;
+			wire.dlc = can_fd_len2dlc(cfd->len);
+		} else {
+			wire.dlc = cfd->len; /* classic: len == dlc (0-8) */
+		}
+		if (rtr)
+			wire.flags |= LW_CAN_FLAG_RTR; /* remote frame: no data bytes */
+		memcpy(decoded + LW_CAN_PACKET_HEADER_SIZE, &wire,
+		       LW_CAN_FRAME_HEADER_SIZE);
+		if (!rtr)
+			memcpy(decoded + LW_CAN_PACKET_HEADER_SIZE + LW_CAN_FRAME_HEADER_SIZE,
+			       cfd->data, data_len);
+
+		crc_le = cpu_to_le32(lw_can_crc(decoded, body_len));
+		memcpy(decoded + body_len, &crc_le, LW_CAN_CRC_SIZE);
+		decoded_len = body_len + LW_CAN_CRC_SIZE;
 	}
-	if (rtr)
-		pkt->payload.frame.flags |= LW_CAN_FLAG_RTR; /* no data bytes for a remote frame */
-	else
-		memcpy(pkt->payload.frame.data, cfd->data, cfd->len);
-	pkt->crc = cpu_to_le32(lw_can_crc(pkt));
+
+	/* COBS-encode with a trailing 0x00 delimiter. */
+	enc_len = lw_can_cobs_encode(decoded, decoded_len, encoded);
+	encoded[enc_len++] = 0x00;
+
+	urb = usb_alloc_urb(0, GFP_ATOMIC);
+	if (!urb)
+		goto err_free_ctx;
+
+	buf = usb_alloc_coherent(priv->udev, enc_len, GFP_ATOMIC, &urb->transfer_dma);
+	if (!buf)
+		goto err_free_urb;
+	memcpy(buf, encoded, enc_len);
 
 	/* Stash the skb for local echo; completed by the device's TX_EVENT. */
 	can_put_echo_skb(skb, netdev, ctx->echo_index, 0);
 
 	usb_fill_bulk_urb(urb, priv->udev,
 			  usb_sndbulkpipe(priv->udev, priv->ep_out),
-			  pkt, sizeof(*pkt), lw_can_write_bulk_callback, ctx);
+			  buf, enc_len, lw_can_write_bulk_callback, ctx);
 	urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
 	usb_anchor_urb(urb, &priv->tx_submitted);
 
@@ -546,7 +673,7 @@ static netdev_tx_t lw_can_start_xmit(struct sk_buff *skb,
 		can_free_echo_skb(netdev, ctx->echo_index, NULL);
 		atomic_dec(&priv->tx_active);
 		usb_unanchor_urb(urb);
-		usb_free_coherent(priv->udev, sizeof(*pkt), pkt, urb->transfer_dma);
+		usb_free_coherent(priv->udev, enc_len, buf, urb->transfer_dma);
 		usb_free_urb(urb);
 		lw_can_put_tx_context(ctx);
 		if (err == -ENODEV) {

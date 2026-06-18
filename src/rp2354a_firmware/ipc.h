@@ -2,23 +2,18 @@
  * @file ipc.h
  * @brief Inter-core command definitions for core 1 → core 0 communication.
  *
- * Commands are sent through the RP2350 inter-core FIFO (multicore_fifo).
- * Each command is one 32-bit word. Commands with a payload push additional
- * words immediately after the command word; core 0 pops them in order.
+ * Commands are sent through the core_event_queue_1_0 lock-free queue (see main.h).
+ * Each command is one core_event_t: event_id is an IPC_CMD_* value and any
+ * payload is carried inline in event_data.
  *
- * A CAN bit-timing phase (brp/tseg1/tseg2/sjw) is packed into two words:
- *   word0 = brp | (tseg1 << 16)
- *   word1 = tseg2 | (sjw << 8)
- * See IPC_BITTIMING_PACK_* / IPC_BITTIMING_UNPACK_* helpers below.
- *
- * Protocol per command:
- *   IPC_CMD_OPEN              — [cmd]
- *   IPC_CMD_CLOSE             — [cmd]
- *   IPC_CMD_SET_MODE          — [cmd] [uint32_t opmode (mcp251xfd_opmode_t value)]
- *   IPC_CMD_SET_BITTIMING     — [cmd] [word0] [word1]  (nominal phase)
- *   IPC_CMD_SET_DATA_BITTIMING — [cmd] [word0] [word1] (data phase)
- *   IPC_CMD_SET_TERMINATION   — [cmd] [uint32_t enable (1 = on, 0 = off)]
- *   IPC_CMD_RESTART           — [cmd]  (recover from bus-off, resume NORMAL)
+ * Payload per command (event_data layout):
+ *   IPC_CMD_OPEN              — none
+ *   IPC_CMD_CLOSE             — none
+ *   IPC_CMD_SET_MODE          — uint32_t opmode (mcp251xfd_opmode_t value)
+ *   IPC_CMD_SET_BITTIMING     — usb_can_bittiming_t (nominal phase)
+ *   IPC_CMD_SET_DATA_BITTIMING — usb_can_bittiming_t (data phase)
+ *   IPC_CMD_SET_TERMINATION   — uint32_t enable (1 = on, 0 = off)
+ *   IPC_CMD_RESTART           — none  (recover from bus-off, resume NORMAL)
  *
  * @author Leo Walker
  * @copyright (c) Leo Walker 2025 @ MIT License @cite MIT License
@@ -64,13 +59,5 @@ extern device_status_t g_device_status;
 #define IPC_CMD_SET_TERMINATION   0x05U /**< Payload: one word — 1 = enable, 0 = disable. */
 #define IPC_CMD_SET_DATA_BITTIMING 0x06U /**< Payload: two packed bit-timing words (data phase). */
 #define IPC_CMD_RESTART           0x07U /**< No payload: recover from bus-off and resume NORMAL. */
-
-/* Pack/unpack a bit-timing phase to/from two inter-core FIFO words. */
-#define IPC_BITTIMING_PACK_W0(brp, tseg1)  ((uint32_t)(brp) | ((uint32_t)(tseg1) << 16))
-#define IPC_BITTIMING_PACK_W1(tseg2, sjw)  ((uint32_t)(tseg2) | ((uint32_t)(sjw) << 8))
-#define IPC_BITTIMING_UNPACK_BRP(w0)       ((uint16_t)((w0) & 0xFFFFU))
-#define IPC_BITTIMING_UNPACK_TSEG1(w0)     ((uint16_t)((w0) >> 16))
-#define IPC_BITTIMING_UNPACK_TSEG2(w1)     ((uint8_t)((w1) & 0xFFU))
-#define IPC_BITTIMING_UNPACK_SJW(w1)       ((uint8_t)(((w1) >> 8) & 0xFFU))
 
 #endif /* _IPC_H_ */
