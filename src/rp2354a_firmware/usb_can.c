@@ -277,7 +277,7 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
             status.tec         = g_device_status.tec;
             status.rec         = g_device_status.rec;
             status.termination = g_device_status.termination;
-            status._reserved   = 0;
+            status.fault       = g_device_status.fault;
             return tud_control_xfer(rhport, request, &status, sizeof(status));
         }
         break;
@@ -294,10 +294,11 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
 void tud_suspend_cb(bool remote_wakeup_en)
 {
     (void)remote_wakeup_en;
-    post_core_event(IPC_CMD_CLOSE, NULL, 0);
+    // The bus is deliberately left open. Suspend also fires on ordinary host autosuspend,
+    // and closing here would drop frames the host still expects to be captured.
 }
 
 void tud_resume_cb(void)
 {
-    // Host will send USB_CAN_REQ_OPEN when it is ready to use the bus.
+    // Nothing to restore: suspend does not change the CAN bus state.
 }

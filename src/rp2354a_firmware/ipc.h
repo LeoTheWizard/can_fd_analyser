@@ -38,6 +38,20 @@ typedef enum can_bus_state
 } can_bus_state_t;
 
 /**
+ * @brief Controller failure latched in device_status_t.fault (USB_CAN_FAULT_* mirrors these).
+ * bus_state cannot express a failure on its own: a controller that never left configuration
+ * mode is indistinguishable from one that is merely closed.
+ */
+typedef enum can_fault
+{
+    CAN_FAULT_NONE = 0,   // No controller failure recorded.
+    CAN_FAULT_INIT,       // Controller bring-up failed; the device cannot reach the bus.
+    CAN_FAULT_OPMODE,     // An operating-mode change was rejected or timed out.
+    CAN_FAULT_BITTIMING,  // Bit-timing segments were rejected; the previous timing still applies.
+    CAN_FAULT_RECOVERY,   // Bus-off recovery failed; the controller is still off the bus.
+} can_fault_t;
+
+/**
  * @brief Live device status, written by core 0 and read by core 1 (USB control handler).
  * Each field is a single byte so individual reads are atomic; a status snapshot can
  * tolerate momentary cross-field skew, so no lock is used.
@@ -48,6 +62,7 @@ typedef struct device_status
     volatile uint8_t tec;         // Transmit error counter (last known).
     volatile uint8_t rec;         // Receive error counter (last known).
     volatile uint8_t termination; // 1 if the on-board 120Ω resistor is enabled.
+    volatile uint8_t fault;       // can_fault_t value; latched until the next successful bring-up.
 } device_status_t;
 
 extern device_status_t g_device_status;

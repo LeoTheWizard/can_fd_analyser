@@ -60,6 +60,17 @@
 #define USB_CAN_STATE_BUS_OFF 4 /**< Bus-off. */
 
 /**
+ * Fault codes in usb_can_status_t.fault (match the device's can_fault_t). The device
+ * latches the most recent controller failure here; bus_state alone cannot express one,
+ * because a controller that never left configuration mode still reports CONFIG.
+ */
+#define USB_CAN_FAULT_NONE 0        /**< No controller failure recorded. */
+#define USB_CAN_FAULT_INIT 1        /**< Controller bring-up failed; the device cannot reach the bus. */
+#define USB_CAN_FAULT_OPMODE 2      /**< An operating-mode change was rejected or timed out. */
+#define USB_CAN_FAULT_BITTIMING 3   /**< Bit-timing segments were rejected; the previous timing still applies. */
+#define USB_CAN_FAULT_RECOVERY 4    /**< Bus-off recovery failed; the controller is still off the bus. */
+
+/**
  * @brief Reply payload for USB_CAN_REQ_GET_STATUS (device-to-host, 8 bytes).
  */
 typedef struct __attribute__((packed)) usb_can_status
@@ -71,7 +82,7 @@ typedef struct __attribute__((packed)) usb_can_status
     uint8_t tec;         /**< Transmit error counter (last known). */
     uint8_t rec;         /**< Receive error counter (last known). */
     uint8_t termination; /**< 1 if the on-board 120Ω resistor is enabled. */
-    uint8_t _reserved;
+    uint8_t fault;       /**< USB_CAN_FAULT_* — most recent controller failure, or NONE. */
 } usb_can_status_t;
 
 /**

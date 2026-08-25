@@ -34,6 +34,17 @@
 #define LW_CAN_REQ_RESTART          0x07 /* recover from bus-off, resume NORMAL; no data */
 #define LW_CAN_REQ_GET_STATUS       0x08 /* device-to-host: read struct lw_can_status */
 
+/*
+ * Controller failures the device latches in struct lw_can_status.fault. bus_state cannot
+ * express one: a controller that never left configuration mode reads the same as a closed
+ * one, so without this a failed bring-up looks like a healthy idle device.
+ */
+#define LW_CAN_FAULT_NONE      0
+#define LW_CAN_FAULT_INIT      1 /* bring-up failed; the device cannot reach the bus */
+#define LW_CAN_FAULT_OPMODE    2 /* an operating-mode change was rejected or timed out */
+#define LW_CAN_FAULT_BITTIMING 3 /* segments rejected; the previous bit timing still applies */
+#define LW_CAN_FAULT_RECOVERY  4 /* bus-off recovery failed; still off the bus */
+
 /* Reply for LW_CAN_REQ_GET_STATUS (device-to-host, 8 bytes). */
 struct lw_can_status {
 	__u8 fw_major;
@@ -43,7 +54,7 @@ struct lw_can_status {
 	__u8 tec;
 	__u8 rec;
 	__u8 termination; /* 1 if on-board 120R enabled */
-	__u8 _reserved;
+	__u8 fault;       /* LW_CAN_FAULT_* — most recent controller failure */
 } __packed;
 
 /* Bulk packet type tag. */
@@ -113,9 +124,10 @@ struct lw_can_error {
 } __packed;
 
 /*
- * Transmit confirmation (device -> host, type == LW_CAN_MSG_TX_EVENT). cookie echoes
- * the packet timestamp_us the host set on the outgoing frame (e.g. an echo index);
- * the packet timestamp_us here is the transmit time.
+ * Transmit confirmation (device -> host, type == LW_CAN_MSG_TX_EVENT). cookie echoes the
+ * packet timestamp_us the host set on the outgoing frame; the packet timestamp_us here is
+ * the transmit time. Cookie 0 is reserved: the device sends it when a transmit event has
+ * no matching request, so the host must offset a real echo index by one.
  */
 struct lw_can_tx_event {
 	__le32 cookie;

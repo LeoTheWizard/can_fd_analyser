@@ -35,7 +35,7 @@ typedef enum can_msg_type
  */
 typedef struct can_message
 {
-    size_t  timestamp; // Microsecond timestamp from the MCP251xFD hardware counter.
+    size_t  timestamp; // Microsecond timestamp from the MCP251xFD hardware Time Base Counter (1 µs tick); captured at RX/TX for frames and TX events, sampled live for bus-error events.
     uint8_t type;      // Use can_msg_type_t values.
     union {
         can_frame_t        frame;    // Valid when type == CAN_MSG_FRAME.

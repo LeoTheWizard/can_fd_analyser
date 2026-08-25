@@ -2,22 +2,27 @@
 
 Status snapshot: the firmware compiles and the USB ↔ CAN data path is structurally
 complete (two cores, lock-free SPSC queues, MCP251xFD driver, framed USB protocol with
-SOF + CRC). It has **not** been verified on real hardware. The items below are what's
-left to finish or decide before it's a dependable CAN module, grouped by theme.
+SOF + CRC). Two modules now carry sustained two-way classic CAN traffic on real hardware;
+see `bringup_fixes.md` for what that took and what is still unexercised. The items below
+are what's left to finish or decide before it's a dependable CAN module, grouped by theme.
 
-## 1. Hardware bring-up (the big unknown)
-- [ ] Nothing has run on real silicon. Verify: SPI comms with the MCP2518FD, 40 MHz
-      crystal/oscillator lock, INT pin timing, transceiver TX/RX, the 120 Ω termination relay.
-- [ ] Confirm `CAN_SPI_BAUDRATE` (15 MHz) is within the MCP2518FD spec for the chosen
-      mode and that reads/writes (incl. CRC reads) are reliable at that rate.
-- [ ] Confirm pin map in `hardware_defs.h` matches the actual PCB.
+## 1. Hardware bring-up
+- [x] DONE: runs on real silicon. SPI comms, 40 MHz oscillator lock, INT pin timing,
+      transceiver TX/RX and the 120 Ω termination relay are all exercised by two modules
+      passing classic CAN traffic in both directions. `CAN_SPI_BAUDRATE` (15 MHz) and the
+      `hardware_defs.h` pin map are confirmed good by the same run.
+- [ ] Still unexercised on hardware: CAN FD (data-phase baud, BRS/FDF/ESI, 64-byte DLC),
+      DLCs that are not a multiple of four, and the bus-off report/restart cycle. See the
+      verification list in `bringup_fixes.md`.
 
 ## 2. Error handling / observability (currently silent failures)
-- [ ] `initialise_can_controller()` ignores **every** return code
-      (`mcp251xfd_initialise`, `change_opmode`, `set_baudrates`, FIFO config). If bring-up
-      fails, USB still enumerates and ACKs commands while CAN does nothing. Add checks +
-      surface failure (LED + an error/status packet to the host).
-- [ ] No firmware-side logging/diagnostics channel for field debugging.
+- [x] DONE: bring-up and IPC return codes are checked. A failure latches a `can_fault_t`
+      (reported in `usb_can_status_t.fault`, logged by the driver at probe), lights the red
+      LED, and leaves `can_ready` false so no service touches an unconfigured controller.
+- [ ] No firmware-side logging/diagnostics channel for field debugging. This is the single
+      biggest gap: two of the three bring-up blockers were device-side register faults the
+      host could only infer, each costing an edit/flash/observe cycle. `pico_stdio_uart` is
+      already linked in.
 - [ ] No watchdog. A blocking SPI call or a hung core has no recovery path.
 - [x] DONE (partial): bus-error events were already reported (CAN_MSG_ERROR). Added
       software RX-queue overflow reporting — when core0 can't enqueue a frame/event
@@ -46,10 +51,17 @@ left to finish or decide before it's a dependable CAN module, grouped by theme.
       scheme. (Note: device→host RX-queue drops are now reported — see item 2.)
 
 ## 5. Timestamps
-- [ ] Inconsistency: `can_queue.h` documents the timestamp as the MCP251xFD hardware
-      counter, but `core0.c` actually stamps with `time_us_32()` (RP2350). Pick one.
-- [ ] `time_us_32()` wraps every ~71 min — define wrap handling, or move to a 64-bit base.
-- [ ] For hardware timestamping in SocketCAN, the MCP251xFD TBC is the better source.
+- [x] DONE: the MCP251xFD Time Base Counter (TBC) is now the single timestamp source.
+      The driver enables it (`mcp251xfd_configure_timestamp`, 1 µs tick), captures a
+      hardware timestamp into every received frame (RXTSEN) and every TEF entry
+      (TX timestamps), and `core0.c` stamps frames/TX events from those. Bus-error and
+      software-overflow events (not tied to a frame) sample the live TBC via
+      `mcp251xfd_get_timestamp()`. `time_us_32()` is no longer used for frame timestamps
+      (only for the driver's SPI-timeout/elapsed callback and the activity LED).
+      Note: RX timestamps cost 4 bytes/object, so the RX FIFO depth dropped 19 → 18 to
+      stay within the 2 KB message RAM (see the budget comment in `core0.c`).
+- [ ] The TBC is 32-bit at 1 µs, so it still wraps every ~71 min — define wrap handling
+      on the host side, or widen to a 64-bit base if absolute time is needed.
 
 ## 6. Bit timing / bitrate (reconcile with SocketCAN model)
 - [x] DONE: chose option (a). The protocol now carries register-level segments

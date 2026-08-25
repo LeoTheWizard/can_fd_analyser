@@ -21,6 +21,7 @@
 #include <linux/netdevice.h>
 #include <linux/ethtool.h>
 #include <linux/crc32.h>
+#include <linux/workqueue.h>
 
 #include <linux/can.h>
 #include <linux/can/dev.h>
@@ -50,6 +51,13 @@ struct lw_can {
 	struct usb_anchor rx_submitted;
 	struct usb_anchor tx_submitted;
 
+	/* Re-arms the RX URB after a transient resubmit/alloc failure so a momentary
+	 * error (e.g. -ENOMEM during a bus-error flood) does not kill RX until the
+	 * interface is restarted. rx_stopping tells the worker to stop self-rescheduling
+	 * during teardown. */
+	struct delayed_work rx_rearm_work;
+	bool rx_stopping;
+
 	/* RX byte-stream assembler (single RX URB, so no locking needed). Collects
 	 * COBS-encoded bytes up to the next 0x00 delimiter. */
 	u8   rx_enc[LW_CAN_MAX_ENCODED];
@@ -58,9 +66,16 @@ struct lw_can {
 
 	struct lw_can_tx_context tx_contexts[LW_CAN_MAX_TX_URBS];
 	spinlock_t tx_ctx_lock;
-	atomic_t tx_active;     /* number of in-flight TX frames */
 
 	char fw_version[16];    /* from GET_STATUS at probe; for ethtool -i */
+
+	/* Transmit-confirmation tallies, dumped on TX timeout. A stalled TX queue means echo
+	 * slots stopped being released, and these say why without needing a bus capture:
+	 * whether confirmations arrived at all, and if so why they did not match. */
+	u32 n_tx_event;           /* LW_CAN_MSG_TX_EVENT packets received */
+	u32 n_tx_event_done;      /* completed an echo slot */
+	u32 n_tx_event_unmatched; /* device had no matching request (cookie 0) */
+	u32 n_tx_event_stale;     /* echo slot already freed */
 };
 
 /*
@@ -209,31 +224,43 @@ static void lw_can_init_tx_contexts(struct lw_can *priv)
 	int i;
 
 	spin_lock_init(&priv->tx_ctx_lock);
-	atomic_set(&priv->tx_active, 0);
 	for (i = 0; i < LW_CAN_MAX_TX_URBS; i++) {
 		priv->tx_contexts[i].priv = priv;
 		priv->tx_contexts[i].echo_index = LW_CAN_MAX_TX_URBS; /* free */
 	}
 }
 
+/*
+ * Claim a free transmit context, stopping the queue when this claim takes the last one.
+ * The stop happens under the same lock that hands contexts out, so a completion running
+ * concurrently cannot wake the queue between the claim and the stop and leave it stopped
+ * with slots free.
+ */
 static struct lw_can_tx_context *lw_can_get_tx_context(struct lw_can *priv)
 {
 	struct lw_can_tx_context *ctx = NULL;
 	unsigned long flags;
-	int i;
+	int i, spare = 0;
 
 	spin_lock_irqsave(&priv->tx_ctx_lock, flags);
 	for (i = 0; i < LW_CAN_MAX_TX_URBS; i++) {
-		if (priv->tx_contexts[i].echo_index == LW_CAN_MAX_TX_URBS) {
-			priv->tx_contexts[i].echo_index = i;
-			ctx = &priv->tx_contexts[i];
+		if (priv->tx_contexts[i].echo_index != LW_CAN_MAX_TX_URBS)
+			continue;
+		if (ctx) {
+			spare++;   /* one spare is enough to know the queue can stay open */
 			break;
 		}
+		priv->tx_contexts[i].echo_index = i;
+		ctx = &priv->tx_contexts[i];
 	}
+	if (ctx && !spare)
+		netif_stop_queue(priv->netdev);
 	spin_unlock_irqrestore(&priv->tx_ctx_lock, flags);
 	return ctx;
 }
 
+/* Release a context and wake the queue. The wake follows the release, so a claim racing
+ * with it either sees the free slot or is woken by this. */
 static void lw_can_put_tx_context(struct lw_can_tx_context *ctx)
 {
 	struct lw_can *priv = ctx->priv;
@@ -242,20 +269,24 @@ static void lw_can_put_tx_context(struct lw_can_tx_context *ctx)
 	spin_lock_irqsave(&priv->tx_ctx_lock, flags);
 	ctx->echo_index = LW_CAN_MAX_TX_URBS;
 	spin_unlock_irqrestore(&priv->tx_ctx_lock, flags);
+
+	netif_wake_queue(priv->netdev);
 }
 
 /* Free echo skbs for frames delivered but never confirmed (e.g. on close). */
 static void lw_can_flush_tx_contexts(struct lw_can *priv)
 {
+	unsigned long flags;
 	int i;
 
+	spin_lock_irqsave(&priv->tx_ctx_lock, flags);
 	for (i = 0; i < LW_CAN_MAX_TX_URBS; i++) {
 		if (priv->tx_contexts[i].echo_index != LW_CAN_MAX_TX_URBS) {
 			can_free_echo_skb(priv->netdev, i, NULL);
 			priv->tx_contexts[i].echo_index = LW_CAN_MAX_TX_URBS;
 		}
 	}
-	atomic_set(&priv->tx_active, 0);
+	spin_unlock_irqrestore(&priv->tx_ctx_lock, flags);
 }
 
 /* ---- RX path ------------------------------------------------------------- */
@@ -369,6 +400,22 @@ static void lw_can_rx_error(struct lw_can *priv, const u8 *payload, u16 payload_
 		}
 	}
 
+	/* CiBDIAG names the physical fault in a way TEC/REC cannot: ACK errors mean nobody is
+	 * acknowledging (bitrate or peer mode), while stuff/form/CRC errors mean the bus itself
+	 * is corrupting frames (bit timing, termination, wiring). */
+	if (e->nack_err || e->nstuff_err || e->nform_err || e->ncrc_err ||
+	    e->nbit0_err || e->nbit1_err)
+		netdev_dbg(netdev,
+			   "nominal bus errors: ack=%u stuff=%u form=%u crc=%u bit0=%u bit1=%u\n",
+			   e->nack_err, e->nstuff_err, e->nform_err, e->ncrc_err,
+			   e->nbit0_err, e->nbit1_err);
+
+	if (e->dbit0_err || e->dbit1_err || e->dform_err || e->dstuff_err || e->dcrc_err)
+		netdev_dbg(netdev,
+			   "data bus errors: stuff=%u form=%u crc=%u bit0=%u bit1=%u\n",
+			   e->dstuff_err, e->dform_err, e->dcrc_err,
+			   e->dbit0_err, e->dbit1_err);
+
 	if (!skb)
 		return;
 
@@ -391,18 +438,27 @@ static void lw_can_rx_tx_event(struct lw_can *priv, const u8 *payload, u16 paylo
 	memcpy(&ev, payload, sizeof(ev));
 	cookie = le32_to_cpu(ev.cookie);
 
+	/* The device sends 0 for a transmit it cannot attribute to a request. Completing an
+	 * echo slot on that would free an unrelated skb, so drop it. */
+	if (cookie == 0) {
+		priv->n_tx_event_unmatched++;
+		return;
+	}
+	cookie--;
+
 	if (cookie >= LW_CAN_MAX_TX_URBS) {
 		netdev_warn_once(netdev, "TX event with bad cookie %u\n", cookie);
 		return;
 	}
-	if (priv->tx_contexts[cookie].echo_index != cookie)
+	if (priv->tx_contexts[cookie].echo_index != cookie) {
+		priv->n_tx_event_stale++;
 		return; /* slot already freed (e.g. after bus-off) */
+	}
 
+	priv->n_tx_event_done++;
 	netdev->stats.tx_packets++;
 	netdev->stats.tx_bytes += can_get_echo_skb(netdev, cookie, NULL);
 	lw_can_put_tx_context(&priv->tx_contexts[cookie]);
-	atomic_dec(&priv->tx_active);
-	netif_wake_queue(netdev);
 }
 
 /* Validate a COBS-decoded packet (length + CRC) and dispatch by type. */
@@ -439,6 +495,7 @@ static void lw_can_handle_packet(struct lw_can *priv, const u8 *buf, size_t len)
 		lw_can_rx_error(priv, payload, payload_len);
 		break;
 	case LW_CAN_MSG_TX_EVENT:
+		priv->n_tx_event++;
 		lw_can_rx_tx_event(priv, payload, payload_len);
 		break;
 	default:
@@ -502,13 +559,17 @@ resubmit:
 	err = usb_submit_urb(urb, GFP_ATOMIC);
 	if (err) {
 		usb_unanchor_urb(urb);
-		/* No resubmit: free the buffer; the core frees the URB after we return. */
+		/* Free the buffer; the core frees the URB after we return. */
 		usb_free_coherent(priv->udev, LW_CAN_RX_BUFFER_SZ,
 				  urb->transfer_buffer, urb->transfer_dma);
-		if (err == -ENODEV)
+		if (err == -ENODEV) {
 			netif_device_detach(netdev);
-		else
-			netdev_warn(netdev, "RX resubmit failed: %d\n", err);
+		} else {
+			/* Transient failure (e.g. -ENOMEM): re-arm RX from process
+			 * context instead of dying until the interface is restarted. */
+			netdev_warn_once(netdev, "RX resubmit failed (%d); re-arming\n", err);
+			schedule_delayed_work(&priv->rx_rearm_work, msecs_to_jiffies(10));
+		}
 	}
 }
 
@@ -551,6 +612,27 @@ static int lw_can_start_rx(struct lw_can *priv)
 	return 0;
 }
 
+/* Re-arm RX after a transient resubmit/alloc failure. Runs in process context
+ * (workqueue), so lw_can_start_rx's GFP_KERNEL allocations are allowed. Retries with
+ * back-off until it succeeds, the device is gone, or teardown sets rx_stopping. */
+static void lw_can_rx_rearm(struct work_struct *work)
+{
+	struct lw_can *priv = container_of(to_delayed_work(work),
+					   struct lw_can, rx_rearm_work);
+	int err;
+
+	if (READ_ONCE(priv->rx_stopping))
+		return;
+
+	err = lw_can_start_rx(priv);
+	if (err == -ENODEV)
+		netif_device_detach(priv->netdev);
+	else if (err)
+		schedule_delayed_work(&priv->rx_rearm_work, msecs_to_jiffies(50));
+	else
+		netdev_info(priv->netdev, "RX re-armed after transfer error\n");
+}
+
 /* ---- TX path ------------------------------------------------------------- */
 
 static void lw_can_write_bulk_callback(struct urb *urb)
@@ -569,8 +651,6 @@ static void lw_can_write_bulk_callback(struct urb *urb)
 	if (ctx->echo_index != LW_CAN_MAX_TX_URBS) {
 		can_free_echo_skb(netdev, ctx->echo_index, NULL);
 		lw_can_put_tx_context(ctx);
-		atomic_dec(&priv->tx_active);
-		netif_wake_queue(netdev);
 	}
 }
 
@@ -612,7 +692,7 @@ static netdev_tx_t lw_can_start_xmit(struct sk_buff *skb,
 		__le32 crc_le;
 
 		hdr.type = LW_CAN_MSG_FRAME;
-		hdr.timestamp_us = cpu_to_le32(ctx->echo_index); /* echo cookie */
+		hdr.timestamp_us = cpu_to_le32(ctx->echo_index + 1); /* echo cookie; 0 is reserved */
 		hdr.payload_len = cpu_to_le16(payload_len);
 		memcpy(decoded, &hdr, LW_CAN_PACKET_HEADER_SIZE);
 
@@ -664,24 +744,17 @@ static netdev_tx_t lw_can_start_xmit(struct sk_buff *skb,
 	urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
 	usb_anchor_urb(urb, &priv->tx_submitted);
 
-	/* Stop the queue once every echo slot is in use. */
-	if (atomic_inc_return(&priv->tx_active) >= LW_CAN_MAX_TX_URBS)
-		netif_stop_queue(netdev);
-
 	err = usb_submit_urb(urb, GFP_ATOMIC);
 	if (err) {
 		can_free_echo_skb(netdev, ctx->echo_index, NULL);
-		atomic_dec(&priv->tx_active);
 		usb_unanchor_urb(urb);
 		usb_free_coherent(priv->udev, enc_len, buf, urb->transfer_dma);
 		usb_free_urb(urb);
-		lw_can_put_tx_context(ctx);
-		if (err == -ENODEV) {
+		lw_can_put_tx_context(ctx); /* wakes the queue: a slot freed up again */
+		if (err == -ENODEV)
 			netif_device_detach(netdev);
-		} else {
+		else
 			netdev_warn(netdev, "TX submit failed: %d\n", err);
-			netif_wake_queue(netdev); /* a slot freed up again */
-		}
 		return NETDEV_TX_OK;
 	}
 
@@ -704,6 +777,8 @@ static int lw_can_open(struct net_device *netdev)
 	struct lw_can *priv = netdev_priv(netdev);
 	int err;
 
+	WRITE_ONCE(priv->rx_stopping, false);
+
 	err = open_candev(netdev);
 	if (err)
 		return err;
@@ -724,6 +799,8 @@ static int lw_can_open(struct net_device *netdev)
 	return 0;
 
 err_kill_rx:
+	WRITE_ONCE(priv->rx_stopping, true);
+	cancel_delayed_work_sync(&priv->rx_rearm_work);
 	usb_kill_anchored_urbs(&priv->rx_submitted);
 err_close:
 	close_candev(netdev);
@@ -737,6 +814,10 @@ static int lw_can_close(struct net_device *netdev)
 	netif_stop_queue(netdev);
 
 	lw_can_ctrl(priv, LW_CAN_REQ_CLOSE, 0, NULL, 0);
+
+	/* Stop the RX re-arm worker before killing URBs so it cannot resubmit afterwards. */
+	WRITE_ONCE(priv->rx_stopping, true);
+	cancel_delayed_work_sync(&priv->rx_rearm_work);
 
 	usb_kill_anchored_urbs(&priv->tx_submitted);
 	usb_kill_anchored_urbs(&priv->rx_submitted);
@@ -786,6 +867,9 @@ static void lw_can_tx_timeout(struct net_device *netdev, unsigned int txqueue)
 	struct lw_can *priv = netdev_priv(netdev);
 
 	netdev_warn(netdev, "TX timeout, flushing pending transmits\n");
+	netdev_warn(netdev, "tx confirmations: received=%u completed=%u unmatched=%u stale=%u\n",
+		    priv->n_tx_event, priv->n_tx_event_done,
+		    priv->n_tx_event_unmatched, priv->n_tx_event_stale);
 	netdev->stats.tx_errors++;
 
 	usb_kill_anchored_urbs(&priv->tx_submitted);
@@ -848,6 +932,7 @@ static int lw_can_probe(struct usb_interface *intf,
 
 	init_usb_anchor(&priv->rx_submitted);
 	init_usb_anchor(&priv->tx_submitted);
+	INIT_DELAYED_WORK(&priv->rx_rearm_work, lw_can_rx_rearm);
 	lw_can_init_tx_contexts(priv);
 
 	priv->can.clock.freq            = LW_CAN_CLOCK_HZ;
@@ -874,6 +959,12 @@ static int lw_can_probe(struct usb_interface *intf,
 			  status.fw_major, status.fw_minor, status.fw_patch);
 		dev_info(&intf->dev, "firmware v%s, 120R termination %s\n",
 			 priv->fw_version, status.termination ? "on" : "off");
+		/* The device answers control requests whether or not its CAN controller came up,
+		 * so without this a dead controller presents as a working interface. */
+		if (status.fault != LW_CAN_FAULT_NONE)
+			dev_err(&intf->dev,
+				"device reports CAN controller fault %u; the bus will not carry traffic\n",
+				status.fault);
 	} else {
 		dev_warn(&intf->dev, "GET_STATUS failed; firmware version unknown\n");
 	}
@@ -899,6 +990,8 @@ static void lw_can_disconnect(struct usb_interface *intf)
 		return;
 
 	unregister_candev(priv->netdev);
+	WRITE_ONCE(priv->rx_stopping, true);
+	cancel_delayed_work_sync(&priv->rx_rearm_work);
 	usb_kill_anchored_urbs(&priv->tx_submitted);
 	usb_kill_anchored_urbs(&priv->rx_submitted);
 	usb_put_dev(priv->udev);

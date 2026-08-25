@@ -51,20 +51,30 @@ can_queue_t can_rx_queue = CAN_QUEUE_STATIC_INIT(can_rx_buffer, CAN_QUEUE_CAPACI
 #define CAN_TX_FIFO_DEPTH 8
 #define CAN_TEF_DEPTH     8 // Transmit Event FIFO; >= TX FIFO depth so it never overflows.
 
-// Message RAM is 2 KB. Each 64-byte FIFO object costs 8 + 64 = 72 bytes; each TEF
-// entry (header only, no timestamp) costs 8 bytes. Budget:
-//   TX(8)x72 + RX(19)x72 + TEF(8)x8 = 576 + 1368 + 64 = 2008 bytes (<= 2048).
+// Time Base Counter prescaler for a 1 µs tick. The MCP2518FD SYSCLK is the 40 MHz
+// oscillator (fosc), and the TBC increments every (prescaler + 1) SYSCLK periods:
+// 40 MHz / 40 = 1 MHz = 1 µs.
+#define CAN_TBC_PRESCALER_1US 39
+
+// Message RAM is 2 KB. A 64-byte object costs 8 (header) + 64 (payload) bytes, plus
+// 4 more when timestamps are enabled: TX = 72, RX = 76 (RX timestamps on), TEF = 12
+// (TX timestamps on). Budget:
+//   TX(8)x72 + RX(18)x76 + TEF(8)x12 = 576 + 1368 + 96 = 2040 bytes (<= 2048).
 // The library's pre-flight RAM check covers only the FIFOs below; the TEF is enabled
 // separately in initialise_can_controller(), so keep this total in mind when tuning.
 static mcp251xfd_fifo_config_t can_fifo_configs[] = {
     [CAN_TX_FIFO - 1] = {.tx = true, .depth = CAN_TX_FIFO_DEPTH, .payload = MCP251XFD_PLSIZE_64},
-    [CAN_RX_FIFO - 1] = {.tx = false, .depth = 19, .payload = MCP251XFD_PLSIZE_64},
+    [CAN_RX_FIFO - 1] = {.tx = false, .depth = 18, .payload = MCP251XFD_PLSIZE_64, .timestamps = true},
 };
 
 // Pending TX echo cookies, recorded when a frame is submitted and returned when its
 // TEF (transmit event) arrives. Single TX FIFO + TEF are in-order, so a plain FIFO
 // keeps cookies aligned with completions. Accessed only by core 0 (no locking).
-#define TX_COOKIE_CAPACITY 16
+//
+// A dropped cookie shifts every later one by a frame, so the FIFO must never fill: size it
+// for every frame the controller can hold unconfirmed (TX FIFO plus unread TEF entries),
+// plus the slot a head/tail ring reserves to tell full from empty.
+#define TX_COOKIE_CAPACITY (CAN_TX_FIFO_DEPTH + CAN_TEF_DEPTH + 1)
 static uint32_t tx_cookies[TX_COOKIE_CAPACITY];
 static size_t   tx_cookie_head = 0;
 static size_t   tx_cookie_tail = 0;
@@ -123,6 +133,43 @@ static void initialise_leds(void)
     gpio_set_dir(GPIO_LED_GREEN, GPIO_OUT);
     gpio_set_dir(GPIO_LED_YELLOW, GPIO_OUT);
     gpio_set_dir(GPIO_LED_RED, GPIO_OUT);
+}
+
+// A pad is function-less and output-disabled out of reset, so gpio_put() on the
+// termination pin does nothing until the pin is claimed for SIO and driven out.
+static void initialise_termination_gpio(void)
+{
+    gpio_init(GPIO_CAN_120R_ENABLE);
+    gpio_set_dir(GPIO_CAN_120R_ENABLE, GPIO_OUT);
+}
+
+// Drive the on-board 120Ω termination relay and publish its state for GET_STATUS.
+static void set_termination(bool enabled)
+{
+    gpio_put(GPIO_CAN_120R_ENABLE, enabled);
+    g_device_status.termination = enabled ? 1 : 0;
+}
+
+// Record a controller failure for GET_STATUS. The earliest fault since bring-up wins:
+// later ones are usually consequences of it, so the first names the real cause.
+static void latch_fault(can_fault_t fault)
+{
+    if (g_device_status.fault == CAN_FAULT_NONE)
+        g_device_status.fault = (uint8_t)fault;
+}
+
+// The controller only switches mode at the next bus idle, so the timeout must outlast the
+// longest frame plus arbitration at the slowest supported bitrate.
+#define CAN_OPMODE_TIMEOUT_US 100000u
+
+// Change operating mode, latching a fault if the controller does not reach it. Callers act
+// on the return: a refused change leaves the controller wherever it was.
+static mcp251xfd_return_t set_opmode(mcp251xfd_opmode_t mode)
+{
+    mcp251xfd_return_t ret = mcp251xfd_change_opmode(can_controller, mode, CAN_OPMODE_TIMEOUT_US);
+    if (ret != MCP251XFD_RETURN_OK)
+        latch_fault(CAN_FAULT_OPMODE);
+    return ret;
 }
 
 // ---- LED status ------------------------------------------------------------
@@ -187,32 +234,31 @@ static void initialise_can_int_gpio(void)
     gpio_pull_up(GPIO_CAN_INT);
 }
 
-static void configure_can_filters(void)
+static bool configure_can_filters(void)
 {
-    // Accept all frames into the RX FIFO.
-    mcp251xfd_configure_filter(can_controller, 0, 0x000, 0x000, false, CAN_RX_FIFO);
+    // Accept all frames into the RX FIFO; SocketCAN filters host-side.
+    return mcp251xfd_configure_filter(can_controller, 0, 0x000, 0x000, false, CAN_RX_FIFO) ==
+           MCP251XFD_RETURN_OK;
 }
 
-static void configure_can_interrupts(void)
+static bool configure_can_interrupts(void)
 {
-    mcp251xfd_configure_interrupts(can_controller,
-                                   MCP251XFD_INT_RX |
-                                       MCP251XFD_INT_TEF |
-                                       MCP251XFD_INT_CAN_ERROR |
-                                       MCP251XFD_INT_RX_OVFLOW |
-                                       MCP251XFD_INT_INVALID);
+    return mcp251xfd_configure_interrupts(can_controller,
+                                          MCP251XFD_INT_RX |
+                                              MCP251XFD_INT_TEF |
+                                              MCP251XFD_INT_CAN_ERROR |
+                                              MCP251XFD_INT_RX_OVFLOW |
+                                              MCP251XFD_INT_INVALID) == MCP251XFD_RETURN_OK;
 }
 
-static void initialise_can_controller(void)
+// True once the controller is configured and safe to drive. Every SPI-touching
+// service is gated on it, so a failed bring-up leaves USB responsive for diagnosis.
+static bool can_ready = false;
+
+// Bring the controller up. Every step needs the previous one to have left the chip in
+// configuration mode, so the first failure abandons the rest.
+static bool configure_can_controller(void)
 {
-    if (can_controller != NULL)
-    {
-        mcp251xfd_destroy_instance(can_controller);
-        can_controller = NULL;
-    }
-
-    can_controller = mcp251xfd_create_instance();
-
     mcp251xfd_config_t cfg = {
         .elapsed_us = time_us_32,
         .delay_func = delay_us_cb,
@@ -227,27 +273,53 @@ static void initialise_can_controller(void)
         .fifo_configs = can_fifo_configs,
         .fifo_count = sizeof(can_fifo_configs) / sizeof(can_fifo_configs[0]),
     };
-    mcp251xfd_initialise(can_controller, &cfg);
 
-    // FIFOs are set up by mcp251xfd_initialise from cfg; configure filters and interrupts.
-    configure_can_filters();
-    configure_can_interrupts();
+    if (mcp251xfd_initialise(can_controller, &cfg) != MCP251XFD_RETURN_OK)
+        return false;
 
-    // Enable the Transmit Event FIFO so transmitted frames are confirmed back to the
-    // host. Timestamps come from time_us_32() at read time (matching the RX path), so
-    // the hardware TEF timestamp is not requested. Must be done in config mode.
-    mcp251xfd_tef_config_t tef_cfg = {.depth = CAN_TEF_DEPTH, .timestamps = false};
-    mcp251xfd_enable_tef(can_controller, &tef_cfg);
+    // FIFOs are set up by mcp251xfd_initialise from cfg; filters and interrupts are not.
+    if (!configure_can_filters() || !configure_can_interrupts())
+        return false;
 
-    // Enable on-board 120Ω termination resistor.
-    gpio_put(GPIO_CAN_120R_ENABLE, 1);
-    g_device_status.termination = 1;
+    // Time Base Counter (1 µs tick): the single timestamp source for received frames
+    // (RXTSEN) and transmit events (TEF).
+    if (mcp251xfd_configure_timestamp(can_controller, true, CAN_TBC_PRESCALER_1US) !=
+        MCP251XFD_RETURN_OK)
+        return false;
+
+    // Transmit Event FIFO: confirms transmitted frames back to the host, stamped from the
+    // same counter as the RX path.
+    mcp251xfd_tef_config_t tef_cfg = {.depth = CAN_TEF_DEPTH, .timestamps = true};
+    return mcp251xfd_enable_tef(can_controller, &tef_cfg) == MCP251XFD_RETURN_OK;
+}
+
+static void initialise_can_controller(void)
+{
+    if (can_controller != NULL)
+    {
+        mcp251xfd_destroy_instance(can_controller);
+        can_controller = NULL;
+    }
+
+    can_ready = false;
+    g_device_status.fault = CAN_FAULT_NONE;
+
+    can_controller = mcp251xfd_create_instance();
+
+    if (can_controller == NULL || !configure_can_controller())
+    {
+        latch_fault(CAN_FAULT_INIT);
+        // Red otherwise means bus-off; both mean the device cannot carry traffic.
+        gpio_put(GPIO_LED_RED, 1);
+        return;
+    }
+
+    set_termination(true);
 
     // Stay in configuration mode (off the bus) until the host opens the interface;
-    // IPC_CMD_OPEN transitions to NORMAL. mcp251xfd_initialise() already left the
-    // controller in config mode, so the device does not drive or ACK the bus yet.
-    mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_CONFIG, 100000);
+    // IPC_CMD_OPEN transitions to NORMAL, so the device does not drive or ACK the bus yet.
     set_bus_state(CAN_BUS_STATE_CONFIG);
+    can_ready = true;
 }
 
 // ---- Helpers ---------------------------------------------------------------
@@ -267,7 +339,7 @@ static void tx_cookie_push(uint32_t cookie)
 {
     size_t next = (tx_cookie_head + 1) % TX_COOKIE_CAPACITY;
     if (next == tx_cookie_tail)
-        return; // Full (should not happen: capacity >= TX FIFO depth). Drop.
+        return; // Unreachable while the capacity above holds; dropping desyncs the rest.
     tx_cookies[tx_cookie_head] = cookie;
     tx_cookie_head = next;
 }
@@ -275,7 +347,7 @@ static void tx_cookie_push(uint32_t cookie)
 static uint32_t tx_cookie_pop(void)
 {
     if (tx_cookie_tail == tx_cookie_head)
-        return 0; // Empty: no matching cookie (e.g. after a bus-off reset).
+        return 0; // Hosts reserve cookie 0 for "unmatched" (e.g. after a bus-off reset).
     uint32_t cookie = tx_cookies[tx_cookie_tail];
     tx_cookie_tail = (tx_cookie_tail + 1) % TX_COOKIE_CAPACITY;
     return cookie;
@@ -288,6 +360,15 @@ static void tx_cookie_reset(void)
 
 // ---- CAN interrupt service -------------------------------------------------
 
+// Current Time Base Counter value, for events not tied to a specific frame
+// (bus errors, software overflow) so they share the RX/TX timestamp source.
+static uint32_t can_now_timestamp(void)
+{
+    uint32_t now = 0;
+    mcp251xfd_get_timestamp(can_controller, &now);
+    return now;
+}
+
 static void service_can_rx(void)
 {
     uint8_t pending = 0;
@@ -298,10 +379,12 @@ static void service_can_rx(void)
     {
         can_message_t msg = {0};
         msg.type = CAN_MSG_FRAME;
-        msg.timestamp = time_us_32();
 
         if (mcp251xfd_get_received(can_controller, CAN_RX_FIFO, &msg.frame) != MCP251XFD_RETURN_OK)
             break;
+
+        // Hardware timestamp captured by the controller when the frame arrived.
+        msg.timestamp = msg.frame.timestamp;
 
         rx_queue_push(&msg);
         note_activity();
@@ -309,22 +392,73 @@ static void service_can_rx(void)
     }
 }
 
+// Cap how often bus-error events are sent to the host. A sustained bus fault can
+// oscillate the controller between error states thousands of times a second; left
+// unthrottled that floods the USB pipe and starves real frames (and can wedge the
+// host RX path). Device status and the LED are refreshed every interrupt — only the
+// host-bound error events are rate-limited.
+#define CAN_ERROR_REPORT_MIN_INTERVAL_US 50000u // ~20 error events/sec max.
+
 static void service_can_error(uint32_t int_flags)
 {
-    can_message_t msg = {0};
-    msg.type = CAN_MSG_ERROR;
-    msg.timestamp = time_us_32();
+    static uint32_t last_emit_us;
+    static can_bus_state_t last_emitted_state = CAN_BUS_STATE_CONFIG;
+    static bool pending_rx_overflow;
 
     mcp251xfd_error_state_t state = {0};
-    if (mcp251xfd_get_error_state(can_controller, &state) == MCP251XFD_RETURN_OK)
+    mcp251xfd_get_error_state(can_controller, &state);
+
+    // Keep the live device status and LED current on every interrupt (no USB cost).
+    g_device_status.tec = state.tec;
+    g_device_status.rec = state.rec;
+
+    can_bus_state_t new_state;
+    if (state.bus_off)
+        new_state = CAN_BUS_STATE_BUS_OFF;
+    else if (state.tx_passive || state.rx_passive)
+        new_state = CAN_BUS_STATE_PASSIVE;
+    else if (state.error_warn)
+        new_state = CAN_BUS_STATE_WARNING;
+    else
+        new_state = CAN_BUS_STATE_ACTIVE;
+    set_bus_state(new_state);
+
+    // Clear and latch any RX overflow so the next emitted report still carries it,
+    // even if this interrupt is throttled. Clearing also stops RXOVIF re-asserting.
+    if (int_flags & MCP251XFD_INT_RX_OVFLOW)
     {
-        msg.error.rec = state.rec;
-        msg.error.tec = state.tec;
-        msg.error.error_warn = state.error_warn;
-        msg.error.rx_passive = state.rx_passive;
-        msg.error.tx_passive = state.tx_passive;
-        msg.error.bus_off = state.bus_off;
+        bool overflowed = false;
+        mcp251xfd_get_rx_overflow(can_controller, CAN_RX_FIFO, &overflowed);
+        if (overflowed)
+            pending_rx_overflow = true;
     }
+
+    bool bus_off_edge = (new_state == CAN_BUS_STATE_BUS_OFF &&
+                         last_emitted_state != CAN_BUS_STATE_BUS_OFF);
+
+    // Drop pending TX cookies once, on entry to bus-off, so they don't mis-pair with
+    // later transmit events. Recovery is host-controlled (IPC_CMD_RESTART) to respect
+    // SocketCAN restart semantics and to avoid blocking this loop in the recovery wait.
+    if (bus_off_edge)
+        tx_cookie_reset();
+
+    // Report bus-off immediately (rare, critical); otherwise emit at most one event
+    // per throttle window, collapsing an error storm into a periodic summary. The
+    // diagnostics read clears CiBDIAG, so each summary aggregates errors since the last.
+    uint32_t now = time_us_32();
+    if (!bus_off_edge && (uint32_t)(now - last_emit_us) < CAN_ERROR_REPORT_MIN_INTERVAL_US)
+        return;
+
+    can_message_t msg = {0};
+    msg.type             = CAN_MSG_ERROR;
+    msg.timestamp        = can_now_timestamp();
+    msg.error.rec        = state.rec;
+    msg.error.tec        = state.tec;
+    msg.error.error_warn = state.error_warn;
+    msg.error.rx_passive = state.rx_passive;
+    msg.error.tx_passive = state.tx_passive;
+    msg.error.bus_off    = state.bus_off;
+    msg.error.rx_overflow = pending_rx_overflow;
 
     mcp251xfd_diagnostics_t diag = {0};
     if (mcp251xfd_read_diagnostics(can_controller, &diag) == MCP251XFD_RETURN_OK)
@@ -349,44 +483,26 @@ static void service_can_error(uint32_t int_flags)
         msg.error.dlc_mismatch = diag.dlc_mismatch;
     }
 
-    if (int_flags & MCP251XFD_INT_RX_OVFLOW)
-    {
-        bool overflowed = false;
-        mcp251xfd_get_rx_overflow(can_controller, CAN_RX_FIFO, &overflowed);
-        msg.error.rx_overflow = overflowed;
-    }
-
     rx_queue_push(&msg);
-
-    g_device_status.tec = state.tec;
-    g_device_status.rec = state.rec;
-    if (state.bus_off)
-        set_bus_state(CAN_BUS_STATE_BUS_OFF);
-    else if (state.tx_passive || state.rx_passive)
-        set_bus_state(CAN_BUS_STATE_PASSIVE);
-    else if (state.error_warn)
-        set_bus_state(CAN_BUS_STATE_WARNING);
-    else
-        set_bus_state(CAN_BUS_STATE_ACTIVE);
-
-    if (state.bus_off)
-    {
-        // Drop pending TX cookies so they don't mis-pair with later transmit events.
-        // Recovery is host-controlled (IPC_CMD_RESTART) to respect SocketCAN restart
-        // semantics and to avoid blocking this loop in the bus-off recovery wait.
-        tx_cookie_reset();
-    }
+    pending_rx_overflow = false;
+    last_emit_us = now;
+    last_emitted_state = new_state;
 }
 
-// Drain the Transmit Event FIFO, emitting a confirmation per transmitted frame.
+// Drain the Transmit Event FIFO, emitting a confirmation per transmitted frame. Bounded by
+// the TEF depth: the FIFO cannot hold more, so a read that keeps succeeding means the read
+// pointer is not advancing and looping further would never return.
 static void service_can_tef(void)
 {
     mcp251xfd_tef_entry_t entry;
-    while (mcp251xfd_read_tef(can_controller, &entry) == MCP251XFD_RETURN_OK)
+    for (unsigned i = 0; i < CAN_TEF_DEPTH; i++)
     {
+        if (mcp251xfd_read_tef(can_controller, &entry) != MCP251XFD_RETURN_OK)
+            break;
+
         can_message_t msg = {0};
         msg.type            = CAN_MSG_TX_EVENT;
-        msg.timestamp       = time_us_32();
+        msg.timestamp       = entry.timestamp; // Hardware timestamp at transmission.
         msg.tx_event.cookie = tx_cookie_pop();
         msg.tx_event.id     = entry.id;
         msg.tx_event.flags  = entry.flags;
@@ -433,76 +549,93 @@ static void service_can_tx(void)
 
 // ---- IPC service -----------------------------------------------------------
 
+// Timeout for the 128 x 11 recessive bits the CAN standard requires before a bus-off node
+// may rejoin: ~2.8 ms at 500 kbit/s, and proportionally longer on slower buses.
+#define CAN_RECOVERY_TIMEOUT_US 200000u
+
+// Apply one phase's bit-timing segments. Registers are writable only in configuration
+// mode; the controller stays there so IPC_CMD_OPEN puts it back on the bus.
+static void apply_bit_timing(const uint8_t *payload, bool data_phase)
+{
+    usb_can_bittiming_t bt;
+    memcpy(&bt, payload, sizeof(bt));
+
+    mcp251xfd_bit_timing_t timing = {
+        .brp   = bt.brp,
+        .tseg1 = bt.tseg1,
+        .tseg2 = bt.tseg2,
+        .sjw   = bt.sjw,
+    };
+
+    if (set_opmode(MCP251XFD_OPMODE_CONFIG) != MCP251XFD_RETURN_OK)
+        return;
+
+    const mcp251xfd_bit_timing_t *nominal = data_phase ? NULL : &timing;
+    const mcp251xfd_bit_timing_t *data = data_phase ? &timing : NULL;
+
+    // A rejected timing leaves the previous registers intact, so the device keeps running at
+    // a bitrate the host does not expect; the fault code is the only signal of that.
+    if (mcp251xfd_set_bit_timing(can_controller, nominal, data) != MCP251XFD_RETURN_OK)
+        latch_fault(CAN_FAULT_BITTIMING);
+}
+
 static void service_ipc(void)
 {
     core_event_t event;
     while (core_event_pop(&core_event_queue_1_0, &event))
     {
+        // Commands are drained even when the controller is unusable, so a wedged bring-up
+        // cannot backlog the queue and starve later ones.
+        if (!can_ready)
+            continue;
+
         switch (event.event_id)
         {
         case IPC_CMD_OPEN:
-            mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_NORMAL, 100000);
-            set_bus_state(CAN_BUS_STATE_ACTIVE);
+            if (set_opmode(MCP251XFD_OPMODE_NORMAL) == MCP251XFD_RETURN_OK)
+                set_bus_state(CAN_BUS_STATE_ACTIVE);
             break;
 
         case IPC_CMD_CLOSE:
-            mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_SLEEP, 100000);
-            set_bus_state(CAN_BUS_STATE_CONFIG);
+            // Configuration mode, not sleep: it is equally off the bus but needs no wake
+            // sequence, so a close/open cycle cannot strand the controller asleep.
+            if (set_opmode(MCP251XFD_OPMODE_CONFIG) == MCP251XFD_RETURN_OK)
+                set_bus_state(CAN_BUS_STATE_CONFIG);
             break;
 
         case IPC_CMD_SET_MODE:
         {
             uint32_t mode;
             memcpy(&mode, event.event_data, sizeof(mode));
-            mcp251xfd_change_opmode(can_controller, (mcp251xfd_opmode_t)mode, 100000);
+            set_opmode((mcp251xfd_opmode_t)mode);
             break;
         }
 
         case IPC_CMD_SET_BITTIMING:
-        {
-            usb_can_bittiming_t bt;
-            memcpy(&bt, event.event_data, sizeof(bt));
-            mcp251xfd_bit_timing_t nominal = {
-                .brp   = bt.brp,
-                .tseg1 = bt.tseg1,
-                .tseg2 = bt.tseg2,
-                .sjw   = bt.sjw,
-            };
-            // Bit-timing registers are writable only in config mode; stay there and let
-            // IPC_CMD_OPEN return to NORMAL when the host brings the interface up.
-            mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_CONFIG, 100000);
-            mcp251xfd_set_bit_timing(can_controller, &nominal, NULL);
+            apply_bit_timing(event.event_data, false);
             break;
-        }
 
         case IPC_CMD_SET_DATA_BITTIMING:
-        {
-            usb_can_bittiming_t bt;
-            memcpy(&bt, event.event_data, sizeof(bt));
-            mcp251xfd_bit_timing_t data = {
-                .brp   = bt.brp,
-                .tseg1 = bt.tseg1,
-                .tseg2 = bt.tseg2,
-                .sjw   = bt.sjw,
-            };
-            mcp251xfd_change_opmode(can_controller, MCP251XFD_OPMODE_CONFIG, 100000);
-            mcp251xfd_set_bit_timing(can_controller, NULL, &data);
+            apply_bit_timing(event.event_data, true);
             break;
-        }
 
         case IPC_CMD_SET_TERMINATION:
         {
             uint32_t enable;
             memcpy(&enable, event.event_data, sizeof(enable));
-            gpio_put(GPIO_CAN_120R_ENABLE, enable ? 1 : 0);
-            g_device_status.termination = enable ? 1 : 0;
+            set_termination(enable != 0);
             break;
         }
 
         case IPC_CMD_RESTART:
-            // Host-requested recovery from bus-off (blocks briefly until the controller
-            // completes the CAN recovery sequence; restart is rare and intentional).
-            mcp251xfd_recover_bus_off(can_controller, 200000);
+            // Blocks until the controller completes the CAN recovery sequence; restart is
+            // rare and host-initiated, so stalling this loop is acceptable.
+            if (mcp251xfd_recover_bus_off(can_controller, CAN_RECOVERY_TIMEOUT_US) !=
+                MCP251XFD_RETURN_OK)
+            {
+                latch_fault(CAN_FAULT_RECOVERY);
+                break;
+            }
             tx_cookie_reset();
             g_device_status.tec = 0;
             g_device_status.rec = 0;
@@ -524,7 +657,7 @@ static void service_sw_overflow_report(void)
 
     can_message_t msg = {0};
     msg.type = CAN_MSG_ERROR;
-    msg.timestamp = time_us_32();
+    msg.timestamp = can_now_timestamp();
     msg.error.sw_overflow = 1;
 
     if (can_queue_push(&can_rx_queue, &msg) == 0)
@@ -533,23 +666,33 @@ static void service_sw_overflow_report(void)
 
 // ---- Entry point -----------------------------------------------------------
 
+// Interrupts serviced per loop pass. A faulting bus re-asserts CERRIF/IVMIF as fast as it
+// is cleared, and RXIF cannot be cleared at all while the RX FIFO holds frames, so an
+// unbounded drain would never return to the IPC and TX work below.
+#define CAN_INTERRUPTS_PER_PASS 8u
+
 void core0_main(void)
 {
     initialise_spi();
     initialise_leds();
-    initialise_can_controller();
+    initialise_termination_gpio();
     initialise_can_int_gpio();
+    initialise_can_controller();
 
     while (true)
     {
         service_ipc();
 
-        // INT pin is active-low; stays asserted until all MCP251xFD flags are cleared.
-        while (!gpio_get(GPIO_CAN_INT))
-            service_can_interrupt();
+        if (can_ready)
+        {
+            // INT is active-low and stays asserted until all MCP251xFD flags are cleared.
+            for (unsigned i = 0; i < CAN_INTERRUPTS_PER_PASS && !gpio_get(GPIO_CAN_INT); i++)
+                service_can_interrupt();
 
-        service_can_tx();
-        service_sw_overflow_report();
+            service_can_tx();
+            service_sw_overflow_report();
+        }
+
         service_activity_led();
     }
 }
